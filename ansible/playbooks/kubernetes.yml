@@ -1,0 +1,63 @@
+---
+- name: Install Kubernetes components
+  hosts: all
+  become: true
+
+  vars:
+    kubernetes_version: "v1.36"
+
+  tasks:
+    - name: Install repository dependencies
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gpg
+          - python3-debian
+        state: present
+
+    - name: Create APT keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Download Kubernetes repository signing key
+      ansible.builtin.get_url:
+        url: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_version }}/deb/Release.key"
+        dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+        mode: '0644'
+
+    - name: Remove legacy Kubernetes repository file
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/kubernetes.list
+        state: absent
+
+    - name: Add Kubernetes APT repository
+      ansible.builtin.deb822_repository:
+        name: kubernetes
+        types: deb
+        uris: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_version }}/deb/"
+        suites: /
+        signed_by: /etc/apt/keyrings/kubernetes-apt-keyring.asc
+        state: present
+
+    - name: Update APT package index
+      ansible.builtin.apt:
+        update_cache: true
+    - name: Install Kubernetes packages
+      ansible.builtin.apt:
+        name:
+          - kubeadm
+          - kubelet
+          - kubectl
+        state: present
+
+    - name: Hold Kubernetes package versions
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubeadm
+        - kubelet
+        - kubectl
