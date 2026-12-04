@@ -1,0 +1,15 @@
+# Private Ansible inventory
+ansible/inventory.ini
+
+# Credentials
+*.pem
+*.key
+.aws/
+.env
+
+# Kubernetes credentials
+.kube/
+kubeconfig
+
+# AWS CLI installer
+awscliv2.zip
