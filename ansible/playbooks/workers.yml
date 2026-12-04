@@ -1,0 +1,22 @@
+---
+- name: Generate Kubernetes join command
+  hosts: control_plane
+  become: true
+
+  tasks:
+    - name: Generate temporary bootstrap token
+      ansible.builtin.command:
+        cmd: kubeadm token create --ttl 15m --print-join-command
+      register: join_command
+      no_log: true
+
+- name: Join worker nodes to Kubernetes cluster
+  hosts: workers
+  become: true
+
+  tasks:
+    - name: Join Kubernetes cluster
+      ansible.builtin.command:
+        cmd: "{{ hostvars[groups['control_plane'][0]]['join_command']['stdout'] }}"
+        creates: /etc/kubernetes/kubelet.conf
+      no_log: true
