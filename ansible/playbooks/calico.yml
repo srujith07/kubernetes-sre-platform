@@ -1,21 +1,197 @@
 ---
-- name: Install Calico networking
+- name: Install and validate Calico networking
   hosts: control_plane
   become: false
-
-  vars:
-    calico_version: "v3.33.1"
-    calico_url: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests"
+  any_errors_fatal: true
 
   tasks:
-    - name: Install Calico CRDs
+    - name: Check existing Calico Installation CRD
       ansible.builtin.command:
-        cmd: "kubectl apply --server-side -f {{ calico_url }}/v3_projectcalico_org.yaml"
+        cmd: >-
+          kubectl get crd installations.operator.tigera.io
+          --ignore-not-found
+          -o name
+      register: calico_crd
+      changed_when: false
+      check_mode: false
 
-    - name: Install Tigera Operator
+    - name: Check existing Tigera Operator deployment
       ansible.builtin.command:
-        cmd: "kubectl apply --server-side -f {{ calico_url }}/tigera-operator.yaml"
+        cmd: >-
+          kubectl get deployment tigera-operator
+          -n tigera-operator
+          --ignore-not-found
+          -o name
+      register: calico_operator
+      changed_when: false
+      check_mode: false
 
-    - name: Install Calico custom resources
+    - name: Check existing Calico Installation resource
       ansible.builtin.command:
-        cmd: "kubectl apply -f {{ calico_url }}/custom-resources.yaml"
+        cmd: >-
+          kubectl get installation default
+          --ignore-not-found
+          -o name
+      register: calico_installation
+      when: calico_crd.stdout | length > 0
+      changed_when: false
+      check_mode: false
+
+    - name: Determine Calico installation state
+      ansible.builtin.set_fact:
+        calico_installation_exists: >-
+          {{
+            (calico_crd.stdout | length > 0) and
+            (calico_operator.stdout | length > 0) and
+            (calico_installation.stdout | default('') | length > 0)
+          }}
+        calico_fresh_installation: >-
+          {{
+            (calico_crd.stdout | length == 0) and
+            (calico_operator.stdout | length == 0)
+          }}
+
+    - name: Prevent changes to partially installed Calico
+      ansible.builtin.assert:
+        that:
+          - calico_installation_exists or calico_fresh_installation
+        fail_msg: >-
+          Partial Calico installation detected.
+          Inspect Calico CRDs, the Tigera Operator and
+          Installation resources before proceeding.
+          Automatic reinstallation has been prevented.
+        success_msg: >-
+          Calico installation state successfully validated.
+
+    - name: Install Calico on an uninitialized cluster
+      when:
+        - calico_fresh_installation
+        - not ansible_check_mode
+      block:
+        - name: Install Calico CRDs
+          ansible.builtin.command:
+            cmd: >-
+              kubectl apply --server-side
+              -f {{ calico_url }}/v3_projectcalico_org.yaml
+
+        - name: Install Tigera Operator
+          ansible.builtin.command:
+            cmd: >-
+              kubectl apply --server-side
+              -f {{ calico_url }}/tigera-operator.yaml
+
+        - name: Wait for Calico Installation CRD
+          ansible.builtin.command:
+            cmd: >-
+              kubectl wait
+              --for=condition=Established
+              crd/installations.operator.tigera.io
+              --timeout=120s
+          changed_when: false
+
+        - name: Install Calico custom resources
+          ansible.builtin.command:
+            cmd: >-
+              kubectl apply
+              -f {{ calico_url }}/custom-resources.yaml
+
+    - name: Validate Calico networking components
+      when:
+        - calico_installation_exists or not ansible_check_mode
+      block:
+        - name: Validate Tigera Operator readiness
+          ansible.builtin.command:
+            cmd: >-
+              kubectl rollout status
+              deployment/tigera-operator
+              -n tigera-operator
+              --timeout=180s
+          changed_when: false
+          check_mode: false
+
+        - name: Wait for Calico node DaemonSet creation
+          ansible.builtin.command:
+            cmd: >-
+              kubectl get daemonset calico-node
+              -n calico-system
+              --ignore-not-found
+              -o name
+          register: calico_daemonset
+          changed_when: false
+          check_mode: false
+          retries: 36
+          delay: 5
+          until:
+            - calico_daemonset.rc == 0
+            - calico_daemonset.stdout | length > 0
+
+        - name: Retrieve deployed Calico node image
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - get
+              - daemonset
+              - calico-node
+              - -n
+              - calico-system
+              - "-o=jsonpath={.spec.template.spec.containers[?(@.name=='calico-node')].image}"
+          register: calico_node_image
+          changed_when: false
+          check_mode: false
+
+        - name: Prevent unintended Calico version changes
+          ansible.builtin.assert:
+            that:
+              - calico_node_image.stdout | length > 0
+              - calico_node_image.stdout.endswith(':' ~ calico_version)
+            fail_msg: >-
+              Calico version mismatch detected.
+              Deployed image: {{ calico_node_image.stdout }}.
+              Expected version: {{ calico_version }}.
+              Use a controlled Calico upgrade procedure.
+            success_msg: >-
+              Calico version {{ calico_version }}
+              successfully validated.
+
+        - name: Validate Calico node DaemonSet readiness
+          ansible.builtin.command:
+            cmd: >-
+              kubectl rollout status
+              daemonset/calico-node
+              -n calico-system
+              --timeout=300s
+          changed_when: false
+          check_mode: false
+
+        - name: Validate Calico node availability
+          ansible.builtin.command:
+            cmd: >-
+              kubectl get daemonset calico-node
+              -n calico-system
+              -o json
+          register: calico_node_status
+          changed_when: false
+          check_mode: false
+
+        - name: Verify Calico node agents are ready
+          ansible.builtin.assert:
+            that:
+              - >-
+                (calico_node_status.stdout |
+                from_json).status.desiredNumberScheduled | int > 0
+              - >-
+                (calico_node_status.stdout |
+                from_json).status.numberReady | int ==
+                (calico_node_status.stdout |
+                from_json).status.desiredNumberScheduled | int
+            fail_msg: >-
+              Calico node agents are not ready on all
+              currently scheduled nodes.
+            success_msg: >-
+              All scheduled Calico node agents are ready.
+
+        - name: Report successful Calico validation
+          ansible.builtin.debug:
+            msg: >-
+              Calico {{ calico_version }} is deployed
+              and its node agents are ready.
