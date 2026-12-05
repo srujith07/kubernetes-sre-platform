@@ -14,11 +14,13 @@ operation and troubleshooting of Kubernetes infrastructure.
 The platform is designed with an emphasis on security,
 reproducibility, maintainability and operational reliability.
 
+**Current status (2026-12-05):** Three-node Kubernetes cluster rebuilt and validated. All nodes are Ready, internal DNS and cross-node Pod connectivity passed, and the worker registration playbook passed an existing-cluster idempotency test. GitOps and observability are planned next.
+
 ## Architecture
 
 ```mermaid
 flowchart TD
-    USER[SRE Engineer] -->|Secure SSH| MGMT
+    USER[SRE Engineer] -->|Restricted Public SSH| MGMT
 
     subgraph AWS["AWS Infrastructure"]
         subgraph VPC["Custom VPC"]
@@ -36,7 +38,7 @@ flowchart TD
             MGMT -->|Private SSH| CP
             MGMT -->|Private SSH| W1
             MGMT -->|Private SSH| W2
-            MGMT -->|Private Kubernetes API| CP
+            MGMT -->|Permitted Private API Path| CP
         end
     end
 
@@ -49,6 +51,11 @@ management EC2 instance, separate from the Kubernetes cluster.
 
 Kubernetes nodes are managed through private VPC connectivity
 without exposing the Kubernetes API directly to the internet.
+Direct public SSH to cluster nodes has been removed. The
+management security group is the sole configured external
+administrative SSH entry point. Direct kubectl and Helm
+access from the management node is still planned; kubectl
+currently runs on the control plane through Ansible.
 
 ## Infrastructure Overview
 
@@ -75,9 +82,9 @@ without exposing the Kubernetes API directly to the internet.
 | IAM Identity Center | Temporary AWS authentication | Implemented |
 | Ansible | Infrastructure automation | Implemented |
 | Bash and jq | Infrastructure discovery and inventory generation | Implemented |
-| Kubernetes | Container orchestration | Rebuild in progress |
+| Kubernetes | Container orchestration | Implemented and validated |
 | containerd | Container runtime | Implemented |
-| Calico | Kubernetes networking | Rebuild validation pending |
+| Calico | Kubernetes networking | Implemented and validated |
 | Git and GitHub | Version control | Implemented |
 | Helm | Kubernetes package management | Planned |
 | Argo CD | GitOps and continuous delivery | Planned |
@@ -109,8 +116,11 @@ flowchart TD
     I --> J[Initialize Control Plane]
     J --> K[Configure Kubeconfig]
     K --> L[Deploy Calico]
-    L --> M[Join Worker Nodes]
-    M --> N[Validate Cluster Health and DNS]
+    L --> P[Validate Worker API Connectivity]
+    P --> Q[Identify Uninitialized Workers]
+    Q --> M[Conditionally Generate Token and Join Workers]
+    M --> R[Validate Worker Readiness]
+    R --> N[Validate Cluster Health and DNS]
 ```
 
 Individual provisioning stages are implemented through
@@ -130,19 +140,46 @@ while node discovery and system configuration are automated.
 - Jinja2-based /etc/hosts generation.
 - Configuration-driven service restart handlers.
 - Safety assertions and conditional task execution.
-- Temporary Kubernetes worker registration tokens.
+- Bounded worker-to-control-plane TCP 6443 connectivity checks.
+- Dynamic grouping of workers requiring registration.
+- Temporary Kubernetes worker registration tokens generated only when required.
+- Registration error handling without exposing bootstrap credentials.
+- Readiness checks for every expected worker.
 - Sensitive output protection.
 - Reusable provisioning playbooks.
 
 Individual instance IDs, hostnames and IP addresses are
 not hardcoded in the provisioning automation.
 
+### Worker Registration and Expansion
+
+The worker playbook checks local kubelet configuration and API
+connectivity before registration. It creates a 15-minute bootstrap
+token only when at least one worker requires registration, then
+validates readiness for every expected worker.
+
+An execution against the existing healthy cluster completed with
+zero changes, zero failures and zero unreachable hosts. Token
+creation and registration were skipped on initialized nodes.
+
+Additional workers can be discovered by their AWS tags without
+hardcoded inventory changes. The intended expansion procedure
+includes hostname configuration, prerequisite installation and
+conditional registration. Fresh worker expansion and deliberate
+connectivity failure tests remain pending. Local kubelet.conf
+existence is an initialization indicator, not proof of valid
+cluster membership; the readiness check helps detect discrepancies.
+
+See [Ansible Automation](ansible/README.md) for the full procedure.
+
 ## Security Practices
 
 The platform incorporates the following security practices:
 
 - Custom VPC and dedicated security groups.
-- Restricted public SSH access.
+- Restricted public SSH access to the management node only.
+- No direct public SSH or Kubernetes API access to cluster nodes.
+- Self-referencing cluster security group for internal node traffic.
 - Private IP-based Kubernetes administration.
 - Security group referencing.
 - SSH host fingerprint verification against AWS console output.
@@ -169,6 +206,7 @@ infrastructure discovery workflow.
 - [x] Establish dedicated management infrastructure
 - [x] Standardize EC2 resource tagging
 - [x] Configure private network administration
+- [x] Remove direct public SSH access to Kubernetes nodes
 
 ### Phase 2: Infrastructure Automation and Kubernetes
 
@@ -182,11 +220,17 @@ infrastructure discovery workflow.
 - [x] Install Kubernetes components
 - [x] Initialize Kubernetes control plane
 - [x] Configure control-plane kubeconfig
-- [ ] Deploy Calico on rebuilt cluster
-- [ ] Join worker nodes to rebuilt cluster
-- [ ] Validate three-node cluster readiness
-- [ ] Validate internal DNS resolution
+- [x] Deploy Calico on rebuilt cluster
+- [x] Join worker nodes to rebuilt cluster
+- [x] Validate three-node cluster readiness
+- [x] Validate internal DNS resolution
+- [x] Validate bidirectional cross-node Pod communication
+- [x] Implement worker API connectivity prechecks
+- [x] Implement conditional bootstrap token generation
+- [x] Validate existing-cluster worker playbook idempotency
+- [ ] Centralize component versions and enforce package version pinning
 - [ ] Implement master orchestration playbook
+- [ ] Test fresh worker expansion and deliberate connectivity failure
 
 ### Phase 3: GitOps
 
@@ -224,6 +268,31 @@ infrastructure discovery workflow.
 - [ ] Document incident response procedures
 - [ ] Validate end-to-end infrastructure reproducibility
 
+## Cluster Validation
+
+Observed on 2026-12-05 following the cluster rebuild:
+
+| Check | Result |
+|---|---|
+| Kubernetes nodes | 3/3 Ready |
+| System Pods | 23/23 Running and Ready |
+| Container restarts | 0 |
+| Calico node agents | 3/3 Running |
+| CoreDNS replicas | 2/2 Running |
+| DNS resolution from both workers | Passed |
+| Bidirectional cross-node Pod connectivity | Passed; 0% packet loss in each direction (4 packets each) |
+| Worker API connectivity prechecks | Passed |
+| Existing-cluster worker playbook | 0 changes, 0 failures, 0 unreachable |
+
+Recorded component versions: Kubernetes v1.36.7, Calico v3.33.1,
+containerd 2.2.1 (previously validated), Ansible Core 2.16.3.
+These are observed versions, not a fully enforced package lock.
+
+See the [Cluster Health Check Runbook](runbooks/cluster-health-check.md)
+for commands and detailed validation results. These checks are a
+point-in-time functional validation, not continuous monitoring or
+an availability guarantee.
+
 ## Troubleshooting and Engineering Experience
 
 ### Incident 1: Cross-Node Networking and DNS Failure
@@ -254,6 +323,26 @@ but end-to-end API connectivity was not successfully validated.
 A dedicated management EC2 instance was introduced to reduce
 workstation dependencies and centralize infrastructure
 administration.
+
+### Incident 3: Worker Registration Failure
+
+During the rebuilt cluster deployment, both workers failed to
+register. Ansible SSH connectivity was healthy, but TCP checks
+from the workers to the control-plane API on port 6443 timed out.
+
+Investigation identified a missing self-referencing inbound rule
+on the Kubernetes security group. The API port was permitted from
+the management security group, but not from the workers themselves.
+Restoring the internal rule resolved the registration failure
+without opening additional public ports or resetting the cluster.
+
+Preventive improvement: the worker registration playbook now checks
+API connectivity before joining, conditionally creates temporary
+bootstrap tokens and validates worker readiness. Existing-cluster
+idempotency was successfully tested; the new registration and
+failure paths still require controlled testing.
+
+Detailed incident analysis: [Issue 12](runbooks/issue.md).
 
 ### Engineering Improvement: Infrastructure Rebuild
 
@@ -306,6 +395,7 @@ kubernetes-sre-platform/
 │       └── workers.yml
 └── runbooks/
     ├── issue.md
+    ├── cluster-health-check.md
     └── bestpractices.md
 ```
 
@@ -325,6 +415,7 @@ intentionally excluded from version control.
 | [AWS CLI and SSH](infrastructure/aws/cli-and-ssh-setup.md) | AWS CLI and secure SSH setup |
 | [Ansible Automation](ansible/README.md) | Detailed Kubernetes provisioning workflow |
 | [Troubleshooting Runbook](runbooks/issue.md) | Infrastructure troubleshooting and incident investigation |
+| [Cluster Health Check](runbooks/cluster-health-check.md) | Node readiness, system health, DNS and cross-node network validation |
 | [Best Practices](runbooks/bestpractices.md) | Operational and security practices |
 
 ## Production Considerations
@@ -344,6 +435,11 @@ Current limitations include:
 - Interactive AWS SSO authentication.
 - Reused SSH credentials.
 - Unrestricted outbound security group traffic.
+- Shared Kubernetes security group with broad internal traffic permissions.
+- Public IPv4 addresses and restricted management-node public SSH.
+- Package versions not fully pinned.
+- Worker expansion and deliberate failure paths not yet tested.
+- Observability and GitOps components not yet deployed.
 - Manual AWS infrastructure provisioning.
 - Individual execution of provisioning playbooks.
 
@@ -356,7 +452,10 @@ Future architectural improvements include:
 - Dedicated management-to-cluster credentials.
 - Centralized access auditing.
 - Least-privilege Kubernetes RBAC.
+- Centralized component version management and exact package pinning.
 - Fully automated provisioning and validation.
+- Granular security groups and Kubernetes NetworkPolicies.
+- Automated infrastructure drift detection.
 - Disaster recovery and backup strategies.
 
 ## Project Objective
@@ -382,9 +481,15 @@ experience rather than simply installing tools.
 
 Actively under development.
 
-AWS infrastructure and centralized management automation
-are implemented. Kubernetes cluster rebuild and validation
-are currently in progress.
+AWS infrastructure, centralized management automation and
+Kubernetes provisioning are implemented. The rebuilt three-node
+cluster passed functional health and network validation. Preventive
+worker connectivity checks and existing-cluster idempotency
+are validated.
+
+Next: centralize component versions, implement the master
+provisioning playbook, configure kubectl and Helm on the management
+node, and bootstrap Argo CD.
 
 GitOps, observability, centralized logging and incident
 response implementations are upcoming milestones.
