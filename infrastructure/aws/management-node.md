@@ -10,8 +10,21 @@ Initially, infrastructure management was performed from local
 workstations. This required configuring AWS CLI, Ansible, SSH keys,
 inventory files and Kubernetes access separately on each machine.
 
-To eliminate workstation dependencies, a dedicated management
+To reduce workstation dependencies, a dedicated management
 node was introduced.
+
+The management node provides a consistent environment for
+infrastructure discovery, SSH verification, Ansible automation,
+Kubernetes administration and future GitOps platform deployment.
+
+Infrastructure administration is now centralized through the
+management node using private VPC connectivity.
+
+Direct public SSH access to Kubernetes nodes has been removed
+from the Kubernetes security group.
+
+The three-node Kubernetes cluster has been successfully rebuilt
+and validated using centralized infrastructure automation.
 
 ## 2. Architecture Decision
 
@@ -20,14 +33,36 @@ Kubernetes workload execution.
 
 ```mermaid
 flowchart TD
-    A[SRE Workstation] -->|SSH TCP 22| B[SRE Management Node]
-    B -->|Private SSH TCP 22| C[Control Plane]
-    B -->|Private SSH TCP 22| D[Worker 01]
-    B -->|Private SSH TCP 22| E[Worker 02]
-    B -->|Private API TCP 6443| C
-    B -->|AWS API| F[AWS EC2]
-    B -->|Git HTTPS| G[GitHub]
+    A[SRE Workstation]
+    B[SRE Management Node]
+    F[AWS EC2 API]
+    G[GitHub]
+
+    A -->|Restricted Public SSH TCP 22| B
+
+    subgraph K8S["Kubernetes Cluster"]
+        C[Control Plane]
+        D[Worker 01]
+        E[Worker 02]
+
+        C <-->|Internal Traffic| D
+        C <-->|Internal Traffic| E
+        D <-->|Internal Traffic| E
+    end
+
+    B -->|Private SSH TCP 22| C
+    B -->|Private SSH TCP 22| D
+    B -->|Private SSH TCP 22| E
+    B -->|Permitted Private API TCP 6443| C
+    B -->|AWS API HTTPS| F
+    B -->|Git HTTPS| G
 ```
+
+The private Kubernetes API network path is permitted by the
+security group configuration.
+
+Direct Kubernetes administration using kubectl and Helm
+from the management node remains a planned implementation.
 
 ### Benefits
 
@@ -35,9 +70,33 @@ flowchart TD
 - Consistent automation environment across workstations.
 - Private IP-based communication with Kubernetes nodes.
 - No requirement to expose the Kubernetes API publicly.
+- No direct public SSH access to Kubernetes nodes.
 - Separation of management and workload infrastructure.
 - Reduced dependency on individual workstations.
 - Simplified infrastructure recovery and administration.
+- Centralized infrastructure discovery and host verification.
+- Reusable automation for infrastructure expansion.
+- Consistent environment for future GitOps administration.
+
+### Workstation Independence
+
+Administrators can access the centralized environment
+from different authorized workstations without reinstalling
+AWS CLI, Ansible or other infrastructure management tools
+on each workstation.
+
+Each authorized workstation still requires:
+
+- An SSH client.
+- Authorized SSH credentials.
+- A trusted source public IP permitted by the management
+  security group.
+- Access to the IAM Identity Center authentication flow
+  when SSO session renewal is required.
+
+The management node reduces workstation configuration
+dependencies but does not eliminate authentication
+and access requirements.
 
 ## 3. EC2 Configuration
 
@@ -55,9 +114,26 @@ flowchart TD
 | Kubernetes Membership | None |
 | Source/Destination Check | Enabled |
 
-The management node operates independently of the Kubernetes cluster.
+The management node operates independently of the
+Kubernetes cluster.
+
+It does not run Kubernetes workload components and
+is not registered as a Kubernetes node.
+
+This separation allows infrastructure troubleshooting
+and recovery operations to continue even when the
+Kubernetes cluster is unavailable, provided the
+management instance and required AWS services remain
+accessible.
+
+Source/destination checking remains enabled because
+the management node does not forward Kubernetes
+Pod traffic.
 
 ## 4. Resource Tagging
+
+The following tagging standard is defined for the
+management instance.
 
 | Key | Value |
 |---|---|
@@ -68,43 +144,139 @@ The management node operates independently of the Kubernetes cluster.
 Role-based tagging allows automation to distinguish management
 infrastructure from Kubernetes nodes.
 
+The Kubernetes discovery script filters instances by the
+project tag and the following role values:
+
+- control-plane
+- worker
+
+The management role is intentionally excluded from
+Kubernetes inventory generation.
+
+The discovery process must not include the management node
+as a Kubernetes provisioning target.
+
+The management tagging table represents the intended
+resource tagging standard. Management instance tags
+should be verified independently because Kubernetes
+discovery only validates its selected cluster resources.
+
 ## 5. Network Security
 
-A dedicated security group was created for the management node
-to enforce network segmentation.
+A dedicated security group was created for the management
+node to enforce network segmentation.
 
-### Management Security Group
+### 5.1 Management Security Group
 
 Security group: `sre-management-sg`
 
 | Direction | Protocol | Port | Source/Destination |
 |---|---|---|---|
-| Inbound | TCP | 22 | Trusted workstation public IP |
+| Inbound | TCP | 22 | Trusted administrator public IP /32 |
 | Outbound | All | All | 0.0.0.0/0 |
 
-### Kubernetes Security Group
+The management node serves as the centralized SSH
+administrative entry point.
+
+Public SSH access is restricted to trusted administrator
+public IP addresses.
+
+If an administrator's public IP changes, the management
+security group must be updated before SSH access can
+be restored.
+
+The Kubernetes security group does not require modification
+when an administrator changes workstations or public
+IP addresses.
+
+### 5.2 Kubernetes Security Group
 
 Security group: `sre-k8s-cluster-sg`
 
-The following additional inbound rules enable private communication
-from the management node.
+#### Inbound Rules
 
 | Protocol | Port | Source | Purpose |
 |---|---|---|---|
-| TCP | 22 | sre-management-sg | Ansible administration |
-| TCP | 6443 | sre-management-sg | Kubernetes API access |
+| TCP | 22 | sre-management-sg | Ansible and SSH administration |
+| TCP | 6443 | sre-management-sg | Kubernetes API administration |
+| All | All | sre-k8s-cluster-sg | Internal Kubernetes node communication |
 
-Security group references are used instead of hardcoded source IP
-addresses.
+#### Outbound Rules
 
-This allows the management instance to be replaced without modifying
-the Kubernetes security group rules, provided the same security
-group is attached.
+| Protocol | Port | Destination |
+|---|---|---|
+| All | All | 0.0.0.0/0 |
+
+Security group references are used instead of hardcoded
+management instance IP addresses.
+
+This allows the management instance to be replaced
+without modifying the Kubernetes security group rules,
+provided the same security group is attached.
+
+The self-referencing Kubernetes security group rule
+permits internal communication between cluster nodes.
+
+This rule is required by the current shared security
+group design and supports Kubernetes registration,
+node management and Calico networking.
+
+The Kubernetes API server is not directly exposed
+to the public internet.
+
+Direct public SSH access to Kubernetes nodes has been
+removed.
+
+### 5.3 Administrative Access Flow
+
+```mermaid
+flowchart LR
+    A[Authorized Workstation]
+    B[Management Node]
+    C[Control Plane]
+    D[Worker Nodes]
+
+    A -->|Restricted Public SSH| B
+    B -->|Private SSH| C
+    B -->|Private SSH| D
+    B -->|Permitted Private Kubernetes API| C
+```
+
+Ansible connects to Kubernetes nodes using dynamically
+discovered private IPv4 addresses.
+
+Kubernetes administrative API access is permitted
+from the management security group.
+
+The management node is not required for normal
+worker-to-control-plane communication.
+
+Cluster nodes communicate directly through the
+internal VPC network.
+
+### 5.4 Network Access Matrix
+
+| Source | Destination | Traffic | Access |
+|---|---|---|---|
+| Trusted workstation | Management node | TCP 22 | Allowed |
+| Management node | Kubernetes nodes | TCP 22 | Allowed |
+| Management node | Kubernetes security group | TCP 6443 | Allowed |
+| Kubernetes nodes | Other Kubernetes nodes | Internal traffic | Allowed |
+| Management node | AWS APIs | HTTPS | Allowed |
+| Management node | GitHub | HTTPS | Allowed |
+| Public internet | Kubernetes nodes | Direct SSH | Not permitted |
+| Public internet | Kubernetes API | TCP 6443 | Not permitted |
+
+These access decisions describe the configured network
+security group permissions.
+
+SSH authentication, Kubernetes authentication and
+authorization remain separate security requirements.
 
 ## 6. IAM and AWS Authentication
 
-AWS CLI authentication uses the existing IAM Identity Center
-configuration.
+AWS CLI authentication uses the existing IAM Identity
+Center configuration.
 
 | Component | Configuration |
 |---|---|
@@ -112,7 +284,9 @@ configuration.
 | Group | SRE-Engineers |
 | Permission Set | SRE-EC2-ReadOnly |
 | AWS CLI Profile | sre |
+| SSO Session | sre-session |
 | Region | eu-west-1 |
+| Authentication Method | Temporary SSO credentials |
 
 The existing read-only permissions are reused for:
 
@@ -121,14 +295,26 @@ The existing read-only permissions are reused for:
 - Private IP address discovery.
 - EC2 console output retrieval.
 - SSH host fingerprint verification.
+- Source/destination check validation.
+- Security group attachment identification.
 
-No permanent AWS access keys are required.
+No permanent AWS access keys are required for
+the configured discovery workflow.
 
-Configure authentication on the management node using:
+### 6.1 Initial SSO Configuration
+
+Configure authentication on the management node:
 
 ```bash
 aws configure sso --use-device-code
 ```
+
+Complete the browser-based authentication flow from
+an authorized workstation.
+
+The AWS CLI profile is configured as:
+
+`sre`
 
 Validate the authenticated identity:
 
@@ -136,33 +322,168 @@ Validate the authenticated identity:
 aws sts get-caller-identity --profile sre
 ```
 
+### 6.2 SSO Session Renewal
+
+IAM Identity Center credentials are temporary and
+require periodic renewal.
+
+If the AWS CLI reports an expired SSO session,
+renew authentication using:
+
+```bash
+aws sso login --profile sre --use-device-code
+```
+
+Validate the session:
+
+```bash
+aws sts get-caller-identity --profile sre
+```
+
+After authentication is restored, rerun the required
+AWS discovery operation.
+
+Session expiration does not indicate that permanent
+access keys need to be created.
+
+### 6.3 Permission Boundaries
+
+The current permission set is intentionally restricted
+to read-only operations required by infrastructure
+discovery.
+
+The configured EC2 permissions include:
+
+| Permission | Purpose |
+|---|---|
+| ec2:DescribeInstances | Instance and infrastructure discovery |
+| ec2:GetConsoleOutput | Trusted SSH fingerprint retrieval |
+
+The existing permission set does not authorize
+security group modification or EC2 provisioning.
+
+Detailed security group rule inspection also requires
+permissions beyond the current discovery configuration.
+
+Infrastructure changes are performed separately using
+an appropriately authorized AWS identity.
+
+The management discovery workflow does not require
+administrative AWS permissions.
+
+### 6.4 Authentication Design
+
+```mermaid
+flowchart TD
+    A[SRE Administrator]
+    B[Management Node AWS CLI]
+    C[IAM Identity Center]
+    D[Temporary AWS Credentials]
+    E[Read-Only EC2 API Access]
+    F[Infrastructure Discovery]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+```
+
+Interactive SSO authentication is appropriate for the
+current administrator-driven lab workflow.
+
+A dedicated least-privilege EC2 IAM role is a future
+improvement for unattended infrastructure discovery.
+
 ## 7. Management Tools
 
 | Tool | Purpose | Status |
 |---|---|---|
 | Git | Repository management | Installed |
-| Ansible | Infrastructure automation | Installed |
+| Ansible Core | Infrastructure automation | Installed |
 | AWS CLI v2 | AWS resource discovery | Installed |
+| Python 3 | Automation runtime | Installed |
 | jq | JSON processing | Installed |
 | curl | Downloads and API testing | Installed |
 | unzip | Archive extraction | Installed |
+| OpenSSH Client | Secure infrastructure communication | Available |
 | Helm | Platform component deployment | Planned |
-| kubectl | Kubernetes administration | Planned |
+| kubectl | Direct Kubernetes administration | Planned |
 
-### Install Supporting Packages
+### 7.1 Recorded Tool Versions
+
+The following versions were observed during management
+node configuration.
+
+| Component | Recorded Version |
+|---|---|
+| Ubuntu | 24.04 LTS |
+| Ansible Core | 2.16.3 |
+| Git | 2.43.0 |
+| Python | 3.12.3 |
+| jq | 1.7 |
+| AWS CLI | Version 2 |
+
+Recorded versions describe the observed environment
+and do not represent enforced package version pinning.
+
+### 7.2 Install Supporting Packages
 
 ```bash
 sudo apt update
 sudo apt install -y ansible git curl unzip jq
 ```
 
-### Clone the Repository
+AWS CLI v2 is installed separately using the official
+AWS CLI distribution.
+
+### 7.3 Validate Management Tools
+
+```bash
+ansible --version
+git --version
+python3 --version
+jq --version
+aws --version
+ssh -V
+```
+
+### 7.4 Clone the Repository
 
 ```bash
 mkdir -p ~/project
 cd ~/project
 git clone https://github.com/srujith07/kubernetes-sre-platform.git
 ```
+
+Repository location:
+
+`~/project/kubernetes-sre-platform`
+
+Retrieve subsequent repository updates using:
+
+```bash
+cd ~/project/kubernetes-sre-platform
+git pull --ff-only
+```
+
+### 7.5 Future Kubernetes Management Tools
+
+Helm and kubectl will be configured on the management
+node before platform component deployment.
+
+Planned responsibilities include:
+
+- Direct Kubernetes API administration.
+- Kubernetes resource inspection.
+- Helm chart management.
+- Argo CD bootstrap deployment.
+- GitOps application management.
+- Monitoring and logging platform administration.
+
+Until direct management-node Kubernetes access is
+configured, kubectl operations are executed on the
+control-plane node through Ansible.
 
 ## 8. Automated Infrastructure Discovery
 
@@ -175,14 +496,39 @@ The discovery script performs the following operations:
 1. Discovers running EC2 instances using project and role tags.
 2. Excludes the dedicated management instance.
 3. Retrieves node names and private IP addresses.
-4. Validates unique hostnames and IP addresses.
-5. Validates AWS source/destination check configuration.
-6. Retrieves trusted SSH fingerprints from EC2 console output.
-7. Compares trusted fingerprints with live ED25519 host keys.
-8. Registers verified host keys in the SSH known_hosts file.
-9. Generates the Ansible inventory after successful verification.
+4. Validates the expected control-plane topology.
+5. Validates unique hostnames and IP addresses.
+6. Validates AWS source/destination check configuration.
+7. Retrieves trusted SSH fingerprints from EC2 console output.
+8. Compares trusted fingerprints with live ED25519 host keys.
+9. Registers verified host keys in the SSH known_hosts file.
+10. Generates the Ansible inventory after successful verification.
 
-Execute the script:
+### 8.1 Discovery Workflow
+
+```mermaid
+flowchart TD
+    A[Execute Discovery Script]
+    B[Authenticate to AWS]
+    C[Discover Tagged EC2 Instances]
+    D[Validate Infrastructure Configuration]
+    E[Retrieve Trusted SSH Fingerprints]
+    F[Compare Live SSH Host Keys]
+    G{Verification Successful?}
+    H[Generate Ansible Inventory]
+    I[Abort with Diagnostic Message]
+
+    A --> B
+    B --> C
+    C --> D
+    D --> E
+    E --> F
+    F --> G
+    G -->|Yes| H
+    G -->|No| I
+```
+
+### 8.2 Execute Infrastructure Discovery
 
 ```bash
 cd ~/project/kubernetes-sre-platform/ansible
@@ -191,13 +537,42 @@ cd ~/project/kubernetes-sre-platform/ansible
 
 The generated inventory is excluded from version control.
 
-No EC2 instance IDs, individual node names or IP addresses are
-hardcoded in the discovery script.
+No EC2 instance IDs, individual node names or IP addresses
+are hardcoded in the discovery script.
+
+The inventory contains private IP addresses and logical
+node names derived from AWS resource tags.
+
+Inventory generation occurs only after successful
+host verification.
+
+Existing SSH host key conflicts cause the discovery
+process to fail rather than silently accepting an
+unexpected host identity.
+
+### 8.3 Infrastructure Expansion
+
+The discovery workflow supports discovering additional
+worker instances that follow the existing tagging
+and networking standards.
+
+Adding a worker is intended to require:
+
+- Launching an appropriately configured EC2 instance.
+- Assigning the required project and role tags.
+- Configuring source/destination checking.
+- Regenerating the Ansible inventory.
+- Configuring the new worker's hostname and prerequisites.
+- Executing the worker registration playbook.
+- Validating node readiness and networking.
+
+The complete additional-worker expansion workflow
+has not yet been tested with a fourth Kubernetes node.
 
 ## 9. SSH Authentication
 
-The management node authenticates to Kubernetes instances using
-SSH private key authentication.
+The management node authenticates to Kubernetes instances
+using SSH private key authentication.
 
 Current private key location:
 
@@ -212,51 +587,441 @@ chmod 400 ~/.ssh/project.pem
 Validate Ansible connectivity:
 
 ```bash
+cd ~/project/kubernetes-sre-platform/ansible
 ansible all -i inventory.ini -m ping
 ```
 
 SSH host key checking remains enabled.
 
-Private keys, generated inventory files and AWS credentials must
-never be committed to GitHub.
+### 9.1 Host Identity Verification
 
-## 10. Infrastructure Validation
+The infrastructure discovery workflow retrieves trusted
+ED25519 fingerprints from AWS EC2 console output and
+compares them against the live SSH host keys.
 
-The following operations were successfully validated:
+This avoids automatically trusting unknown SSH hosts.
 
-- AWS SSO authentication from the management node.
-- Private network connectivity to the Kubernetes API port.
-- Tag-based EC2 instance discovery.
-- SSH fingerprint verification for all three Kubernetes nodes.
-- Automated inventory generation.
-- Ansible connectivity to all three Kubernetes nodes.
-- Automated hostname configuration.
-- Dynamic /etc/hosts configuration.
+The generated Ansible inventory enforces strict SSH
+host key checking.
 
-## 11. Current Security Limitations
+Unexpected host identity changes require investigation
+before the affected host can be trusted.
+
+### 9.2 Credential Protection
+
+The following sensitive and environment-specific data
+must never be committed to GitHub:
+
+- SSH private keys.
+- AWS credentials.
+- AWS SSO session caches.
+- Generated Ansible inventory files.
+- Kubernetes administrator kubeconfig files.
+- Kubernetes bootstrap tokens.
+- GitHub personal access tokens.
+- Application secrets and authentication credentials.
+
+Repository ignore rules provide an additional protection
+against accidental inclusion of sensitive local files.
+
+Ignore rules do not replace credential management,
+repository review or secret scanning.
+
+### 9.3 Current SSH Credential Design
+
+Existing SSH key material is currently reused for
+administrative access to the management node and
+management-to-cluster authentication.
+
+This is a documented limitation of the current
+lab implementation.
+
+Dedicated management-to-cluster credentials and
+independent workstation access credentials are
+planned security improvements.
+
+## 10. Infrastructure Automation
+
+The management node acts as the centralized Ansible
+control node for Kubernetes infrastructure provisioning.
+
+### 10.1 Provisioning Workflow
+
+```mermaid
+flowchart TD
+    A[Infrastructure Discovery]
+    B[SSH Host Verification]
+    C[Ansible Connectivity Validation]
+    D[Hostname Configuration]
+    E[OS Prerequisites]
+    F[Containerd Configuration]
+    G[Kubernetes Installation]
+    H[Control Plane Initialization]
+    I[Kubeconfig Configuration]
+    J[Calico Installation]
+    K[Worker API Connectivity Validation]
+    L[Conditional Worker Registration]
+    M[Node Readiness Validation]
+    N[Cluster Health and Network Validation]
+
+    A --> B --> C --> D --> E --> F --> G
+    G --> H --> I --> J --> K --> L --> M --> N
+```
+
+The workflow is currently executed using individual
+Ansible playbooks.
+
+A master provisioning playbook is planned to orchestrate
+the complete dependency sequence.
+
+### 10.2 Preventive Hostname Configuration
+
+The hostname provisioning playbook configures node
+hostnames before Kubernetes initialization.
+
+The playbook also maintains a managed block in
+`/etc/hosts` using the dynamically generated inventory.
+
+A safety assertion prevents renaming existing Kubernetes
+nodes when their current hostnames do not match the
+inventory names.
+
+Already initialized nodes with matching hostnames can
+pass the safety assertion without being renamed.
+
+This protects existing Kubernetes node identities
+during subsequent infrastructure automation.
+
+### 10.3 Preventive Worker Registration
+
+The worker registration playbook includes preventive
+network connectivity validation.
+
+Playbook location:
+
+`ansible/playbooks/workers.yml`
+
+The updated registration workflow:
+
+1. Checks for existing kubelet configuration.
+2. Validates worker-to-control-plane API connectivity.
+3. Dynamically identifies workers requiring registration.
+4. Generates a temporary bootstrap token only when required.
+5. Registers uninitialized worker nodes.
+6. Protects sensitive bootstrap credentials.
+7. Validates expected worker node readiness.
+
+The control-plane private IP address is dynamically
+retrieved from Ansible inventory.
+
+| Parameter | Configuration |
+|---|---|
+| Kubernetes API Port | 6443 |
+| Connection Timeout | 5 seconds |
+| Overall Connectivity Wait Timeout | 15 seconds |
+| Bootstrap Token TTL | 15 minutes |
+| Worker Readiness Timeout | 180 seconds per worker |
+
+The connectivity precheck was introduced following a
+worker registration incident caused by a missing
+self-referencing security group rule.
+
+### 10.4 Worker Registration Idempotency
+
+The updated worker playbook was executed against
+the existing healthy Kubernetes cluster.
+
+Observed results:
+
+| Validation | Result |
+|---|---|
+| Worker API connectivity | Passed |
+| Existing configuration detection | Passed |
+| Bootstrap token generation | Skipped |
+| Existing worker registration | Skipped |
+| Worker readiness validation | Passed |
+| Configuration changes | 0 |
+| Unreachable nodes | 0 |
+| Failures | 0 |
+
+This confirms the existing-cluster execution path
+does not unnecessarily regenerate bootstrap tokens
+or repeat worker registration.
+
+Fresh worker registration and deliberate network
+failure paths remain to be tested.
+
+The existence of kubelet.conf is used as a local
+initialization indicator.
+
+It does not independently guarantee valid cluster
+membership or healthy kubelet credentials.
+
+The final readiness check helps detect discrepancies,
+but automated stale credential recovery is not
+implemented.
+
+## 11. Infrastructure Validation
+
+Validation date: 2026-12-05
+
+The Kubernetes cluster was successfully rebuilt and
+validated using the centralized management environment.
+
+### 11.1 Management and Automation Validation
+
+| Operation | Status |
+|---|---|
+| AWS SSO authentication | Validated |
+| AWS SSO session renewal | Validated |
+| Tag-based EC2 discovery | Validated |
+| Source/destination check validation | Validated |
+| SSH fingerprint verification | Validated |
+| Automated inventory generation | Validated |
+| Private Ansible connectivity | Validated |
+| Automated hostname configuration | Validated |
+| Dynamic /etc/hosts configuration | Validated |
+| Kubernetes infrastructure provisioning | Validated |
+| Worker API connectivity prechecks | Validated |
+| Worker registration idempotency | Validated |
+
+### 11.2 Kubernetes Cluster Validation
+
+| Component | Observed Result |
+|---|---|
+| Control Plane | Ready |
+| Worker 01 | Ready |
+| Worker 02 | Ready |
+| System Pods | 23/23 Running and Ready |
+| Container Restarts | 0 |
+| Calico Node Agents | 3/3 Running |
+| CoreDNS Replicas | 2/2 Running |
+| kube-proxy | 3/3 Running |
+| Internal Kubernetes DNS | Successful |
+| Bidirectional Cross-Node Pod Communication | Successful |
+
+### 11.3 Recorded Network Validation
+
+| Test Direction | Packets Sent | Packets Received | Packet Loss | Average RTT |
+|---|---:|---:|---:|---:|
+| worker-01 to worker-02 | 4 | 4 | 0% | 0.563 ms |
+| worker-02 to worker-01 | 4 | 4 | 0% | 0.744 ms |
+
+The recorded latency measurements represent a small
+functional diagnostic sample rather than a formal
+performance benchmark.
+
+The complete health validation procedure is documented in:
+
+[Cluster Health Check Runbook](../../runbooks/cluster-health-check.md)
+
+### 11.4 Kubernetes Administration Validation
+
+Kubernetes administration is currently performed
+through Ansible commands executed on the control plane.
+
+Example:
+
+```bash
+cd ~/project/kubernetes-sre-platform/ansible
+
+ansible control_plane -i inventory.ini \
+  -m command -a "kubectl get nodes -o wide"
+```
+
+Validate system components:
+
+```bash
+ansible control_plane -i inventory.ini \
+  -m command -a "kubectl get pods -A -o wide"
+```
+
+Direct management-node kubectl authentication and
+Helm-based platform deployment have not yet been
+configured.
+
+## 12. Operational Incident Experience
+
+### 12.1 Workstation Public IP Change
+
+Changes to the administrator's public IP address
+previously affected SSH connectivity.
+
+Centralized management reduces the scope of required
+security group changes.
+
+Only the management security group's trusted source
+IP configuration needs to be updated.
+
+Kubernetes nodes continue accepting administrative
+SSH connections from the management security group.
+
+### 12.2 SSH Tunnel Connectivity Failure
+
+An earlier workstation-based SSH tunnel approach
+encountered Kubernetes API connectivity difficulties.
+
+The centralized management architecture provides
+a consistent private network environment for
+subsequent Kubernetes administration.
+
+The Kubernetes API does not require direct public
+internet exposure.
+
+### 12.3 Worker Registration Failure
+
+During the recreated Kubernetes cluster deployment,
+both worker nodes failed to register with the
+control plane.
+
+The management node successfully established
+Ansible connectivity, but the workers could not
+reach the Kubernetes API server.
+
+The root cause was a missing self-referencing
+Kubernetes security group rule.
+
+Restoring the rule resolved the registration failure.
+
+Preventive worker-to-API connectivity checks were
+subsequently implemented in the Ansible registration
+playbook.
+
+### 12.4 Expired SSO Session
+
+During infrastructure troubleshooting, an expired
+AWS SSO session temporarily prevented EC2 API
+discovery operations.
+
+Authentication was restored using:
+
+```bash
+aws sso login --profile sre --use-device-code
+```
+
+No permanent access keys or additional AWS permissions
+were required.
+
+This was a secondary diagnostic obstacle rather than
+the root cause of the Kubernetes registration failure.
+
+Detailed incident analysis is available in:
+
+[Infrastructure Incident Runbook](../../runbooks/issue.md)
+
+## 13. Current Implementation Status
+
+| Component | Status |
+|---|---|
+| Dedicated Management EC2 Instance | Implemented |
+| Restricted Public SSH Entry Point | Implemented |
+| Separate Security Groups | Implemented |
+| Removal of Direct Public Cluster SSH | Completed |
+| Private Ansible Connectivity | Validated |
+| IAM Identity Center Authentication | Validated |
+| Dynamic Infrastructure Discovery | Validated |
+| Trusted SSH Fingerprint Verification | Validated |
+| Kubernetes Provisioning | Validated |
+| Preventive Worker Connectivity Checks | Validated on Existing Cluster |
+| Worker Registration Idempotency | Validated |
+| Kubernetes Cluster Health Checks | Validated |
+| Additional Worker Expansion | Designed, Not Yet Tested |
+| Master Provisioning Playbook | Planned |
+| Direct Management-Node kubectl Access | Planned |
+| Helm Installation | Planned |
+| Argo CD Deployment | Planned |
+| Prometheus Monitoring Stack | Planned |
+| Centralized Logging Stack | Planned |
+| Dedicated Management SSH Credentials | Planned |
+| Unattended IAM Role Authentication | Planned |
+
+## 14. Current Security and Operational Limitations
 
 This environment is a cost-conscious, production-inspired
-implementation rather than a fully hardened enterprise environment.
+implementation rather than a fully hardened enterprise
+environment.
 
 Current limitations include:
 
 - Management instance is deployed in a public subnet.
+- The management instance retains a public IPv4 address.
 - SSH access requires trusted source IP restrictions.
 - Existing SSH key material is reused.
 - Interactive SSO authentication requires periodic renewal.
 - Outbound security group traffic is unrestricted.
-- Kubernetes nodes retain their existing public SSH access rules.
-- The management node is a single point of failure for centralized
-  administrative access.
+- Kubernetes nodes use a shared security group.
+- Internal cluster traffic permissions are broad.
+- Centralized administrative access auditing is not
+  implemented.
+- The management node is a single point of failure
+  for centralized administrative access.
+- Management node provisioning remains manual.
+- Management tool versions are not fully pinned.
+- The complete management node recovery workflow
+  has not been independently tested.
+- Automated security group configuration drift detection
+  is not implemented.
+- The full Kubernetes provisioning sequence is not yet
+  orchestrated through a master playbook.
+- Direct management-node Kubernetes API authentication
+  remains to be configured.
 
-## 12. Future Improvements
+The management node is an administrative dependency,
+not a Kubernetes workload execution dependency.
+
+Its failure would interrupt centralized administration
+but would not inherently stop an otherwise healthy
+Kubernetes cluster from running existing workloads.
+
+## 15. Future Improvements
+
+### Infrastructure Automation
+
+- Infrastructure provisioning through Terraform.
+- Dedicated management node provisioning automation.
+- Master Kubernetes provisioning playbook.
+- Automated management environment recovery.
+- Management tool version pinning.
+- Automated worker expansion validation.
+- Infrastructure configuration drift detection.
+
+### Identity and Access Management
 
 - Dedicated management-to-cluster SSH credentials.
-- Removal of direct public SSH access to Kubernetes nodes.
-- Least-privilege EC2 IAM role for unattended discovery automation.
+- Independent workstation SSH credentials.
+- Least-privilege EC2 IAM role for unattended discovery.
+- Centralized administrative access auditing.
+- Least-privilege Kubernetes RBAC for administrative access.
+- Automated credential rotation where appropriate.
+- Repository secret scanning.
+
+### Network Security
+
 - Private subnet deployment for management infrastructure.
 - AWS Systems Manager Session Manager integration.
-- Centralized administrative access auditing.
-- Restricted outbound network policies.
-- Infrastructure provisioning through Terraform.
-- Least-privilege Kubernetes RBAC for administrative access.
+- Restricted outbound network rules.
+- More granular Kubernetes security groups.
+- Automated security group configuration validation.
+
+### Platform Administration
+
+- Install kubectl on the management node.
+- Configure secure Kubernetes API authentication.
+- Install Helm.
+- Bootstrap Argo CD using Helm.
+- Implement GitOps-based platform deployment.
+- Deploy Prometheus, Grafana and Alertmanager.
+- Configure centralized alerting.
+- Deploy centralized logging components.
+- Implement operational dashboards and incident simulations.
+
+## 16. Related Documentation
+
+- [Project Overview](../../README.md)
+- [AWS Infrastructure Setup](network-setup.md)
+- [IAM Setup](iam-setup.md)
+- [AWS CLI and SSH Setup](cli-and-ssh-setup.md)
+- [Ansible Automation](../../ansible/README.md)
+- [Infrastructure Incident Runbook](../../runbooks/issue.md)
+- [Cluster Health Check Runbook](../../runbooks/cluster-health-check.md)
+- [Engineering Best Practices](../../runbooks/bestpractices.md)
