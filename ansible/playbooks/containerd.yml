@@ -2,14 +2,46 @@
 - name: Install and configure container runtime
   hosts: all
   become: true
+  any_errors_fatal: true
 
   tasks:
-    - name: Install containerd
+    - name: Gather installed package information
+      ansible.builtin.package_facts:
+        manager: apt
+
+    - name: Prevent unintended containerd version changes
+      ansible.builtin.assert:
+        that:
+          - >-
+            'containerd' not in ansible_facts.packages or
+            ansible_facts.packages['containerd'][0].version
+            == containerd_package_version
+        fail_msg: >-
+          Containerd package version mismatch on
+          {{ inventory_hostname }}.
+          Installed version:
+          {{ ansible_facts.packages['containerd'][0].version
+             if 'containerd' in ansible_facts.packages
+             else 'Not installed' }}.
+          Expected version: {{ containerd_package_version }}.
+          Use a controlled container runtime upgrade procedure.
+        success_msg: >-
+          Containerd package version validation passed on
+          {{ inventory_hostname }}.
+
+    - name: Install exact containerd package version
       ansible.builtin.apt:
-        name: containerd
+        name: "containerd={{ containerd_package_version }}"
         state: present
         update_cache: true
         cache_valid_time: 3600
+        allow_downgrade: false
+        allow_change_held_packages: false
+
+    - name: Hold containerd package version
+      ansible.builtin.dpkg_selections:
+        name: containerd
+        selection: hold
 
     - name: Create containerd configuration directory
       ansible.builtin.file:
@@ -38,6 +70,55 @@
         name: containerd
         state: started
         enabled: true
+
+    - name: Apply pending containerd configuration changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Refresh installed package information
+      ansible.builtin.package_facts:
+        manager: apt
+
+    - name: Validate installed containerd package version
+      ansible.builtin.assert:
+        that:
+          - "'containerd' in ansible_facts.packages"
+          - >-
+            ansible_facts.packages['containerd'][0].version
+            == containerd_package_version
+        fail_msg: >-
+          Containerd package version validation failed on
+          {{ inventory_hostname }}.
+          Expected version: {{ containerd_package_version }}.
+        success_msg: >-
+          Containerd package version {{ containerd_package_version }}
+          successfully validated on {{ inventory_hostname }}.
+
+    - name: Validate containerd service status
+      ansible.builtin.command:
+        cmd: systemctl is-active containerd
+      register: containerd_service_status
+      changed_when: false
+      check_mode: false
+      failed_when:
+        - containerd_service_status.rc != 0 or
+          containerd_service_status.stdout != 'active'
+
+    - name: Validate containerd CRI socket
+      ansible.builtin.stat:
+        path: "{{ containerd_cri_socket | regex_replace('^unix://', '') }}"
+      register: containerd_socket_status
+
+    - name: Verify containerd CRI socket exists
+      ansible.builtin.assert:
+        that:
+          - containerd_socket_status.stat.exists
+          - containerd_socket_status.stat.issock | default(false)
+        fail_msg: >-
+          Containerd CRI socket is missing or invalid on
+          {{ inventory_hostname }}.
+        success_msg: >-
+          Containerd CRI socket successfully validated on
+          {{ inventory_hostname }}.
 
   handlers:
     - name: Restart containerd
