@@ -1,22 +1,84 @@
 ---
+- name: Validate worker node prerequisites
+  hosts: workers
+  become: true
+  any_errors_fatal: true
+
+  vars:
+    control_plane_ip: "{{ hostvars[groups['control_plane'][0]]['ansible_host'] }}"
+    kubernetes_api_port: 6443
+
+  tasks:
+    - name: Check existing Kubernetes configuration
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_config
+
+    - name: Validate connectivity to Kubernetes API server
+      ansible.builtin.wait_for:
+        host: "{{ control_plane_ip }}"
+        port: "{{ kubernetes_api_port }}"
+        state: started
+        connect_timeout: 5
+        timeout: 15
+        msg: >-
+          Kubernetes API server is unreachable from {{ inventory_hostname }}.
+          Verify security groups, routing and API server availability.
+
+    - name: Identify workers requiring registration
+      ansible.builtin.group_by:
+        key: workers_pending_join
+      when: not kubelet_config.stat.exists
+      changed_when: false
+
 - name: Generate Kubernetes join command
   hosts: control_plane
   become: true
+  any_errors_fatal: true
 
   tasks:
     - name: Generate temporary bootstrap token
       ansible.builtin.command:
         cmd: kubeadm token create --ttl 15m --print-join-command
       register: join_command
+      when: groups.get('workers_pending_join', []) | length > 0
       no_log: true
 
 - name: Join worker nodes to Kubernetes cluster
   hosts: workers
   become: true
+  any_errors_fatal: true
 
   tasks:
-    - name: Join Kubernetes cluster
+    - name: Register uninitialized worker nodes
+      when: inventory_hostname in groups.get('workers_pending_join', [])
+      block:
+        - name: Join Kubernetes cluster
+          ansible.builtin.command:
+            cmd: "{{ hostvars[groups['control_plane'][0]]['join_command']['stdout'] }}"
+            creates: /etc/kubernetes/kubelet.conf
+          no_log: true
+
+      rescue:
+        - name: Report worker registration failure
+          ansible.builtin.fail:
+            msg: >-
+              Kubernetes registration failed on {{ inventory_hostname }}.
+              Inspect kubelet logs, containerd status and API connectivity.
+              Sensitive bootstrap credentials have been withheld.
+
+- name: Validate Kubernetes worker registration
+  hosts: control_plane
+  become: false
+  any_errors_fatal: true
+
+  tasks:
+    - name: Wait for each expected worker node to become Ready
       ansible.builtin.command:
-        cmd: "{{ hostvars[groups['control_plane'][0]]['join_command']['stdout'] }}"
-        creates: /etc/kubernetes/kubelet.conf
-      no_log: true
+        cmd: >-
+          kubectl wait
+          --for=condition=Ready
+          node/{{ item }}
+          --timeout=180s
+      loop: "{{ groups['workers'] }}"
+      changed_when: false
