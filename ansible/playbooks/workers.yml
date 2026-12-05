@@ -6,7 +6,6 @@
 
   vars:
     control_plane_ip: "{{ hostvars[groups['control_plane'][0]]['ansible_host'] }}"
-    kubernetes_api_port: 6443
 
   tasks:
     - name: Check existing Kubernetes configuration
@@ -19,11 +18,14 @@
         host: "{{ control_plane_ip }}"
         port: "{{ kubernetes_api_port }}"
         state: started
-        connect_timeout: 5
-        timeout: 15
+        connect_timeout: "{{ kubernetes_api_connect_timeout }}"
+        timeout: "{{ kubernetes_api_wait_timeout }}"
         msg: >-
-          Kubernetes API server is unreachable from {{ inventory_hostname }}.
+          Kubernetes API server is unreachable from
+          {{ inventory_hostname }}.
+          Destination: {{ control_plane_ip }}:{{ kubernetes_api_port }}.
           Verify security groups, routing and API server availability.
+      check_mode: false
 
     - name: Identify workers requiring registration
       ansible.builtin.group_by:
@@ -39,9 +41,14 @@
   tasks:
     - name: Generate temporary bootstrap token
       ansible.builtin.command:
-        cmd: kubeadm token create --ttl 15m --print-join-command
+        cmd: >-
+          kubeadm token create
+          --ttl {{ kubernetes_bootstrap_token_ttl }}
+          --print-join-command
       register: join_command
-      when: groups.get('workers_pending_join', []) | length > 0
+      when:
+        - groups.get('workers_pending_join', []) | length > 0
+        - not ansible_check_mode
       no_log: true
 
 - name: Join worker nodes to Kubernetes cluster
@@ -51,7 +58,9 @@
 
   tasks:
     - name: Register uninitialized worker nodes
-      when: inventory_hostname in groups.get('workers_pending_join', [])
+      when:
+        - inventory_hostname in groups.get('workers_pending_join', [])
+        - not ansible_check_mode
       block:
         - name: Join Kubernetes cluster
           ansible.builtin.command:
@@ -63,9 +72,12 @@
         - name: Report worker registration failure
           ansible.builtin.fail:
             msg: >-
-              Kubernetes registration failed on {{ inventory_hostname }}.
-              Inspect kubelet logs, containerd status and API connectivity.
-              Sensitive bootstrap credentials have been withheld.
+              Kubernetes registration failed on
+              {{ inventory_hostname }}.
+              Inspect kubelet logs, containerd status
+              and API connectivity.
+              Sensitive bootstrap credentials
+              have been withheld.
 
 - name: Validate Kubernetes worker registration
   hosts: control_plane
@@ -79,6 +91,10 @@
           kubectl wait
           --for=condition=Ready
           node/{{ item }}
-          --timeout=180s
+          --timeout={{ kubernetes_node_ready_timeout }}s
       loop: "{{ groups['workers'] }}"
+      when: >-
+        not ansible_check_mode or
+        item not in groups.get('workers_pending_join', [])
       changed_when: false
+      check_mode: false
