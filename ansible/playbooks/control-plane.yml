@@ -2,16 +2,52 @@
 - name: Initialize Kubernetes control plane
   hosts: control_plane
   become: true
+  any_errors_fatal: true
 
   tasks:
+    - name: Check existing control-plane configuration
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: control_plane_config
+
     - name: Initialize cluster using kubeadm
       ansible.builtin.command:
         cmd: >-
           kubeadm init
-          --kubernetes-version=v1.36.7
-          --apiserver-advertise-address={{ ansible_facts['default_ipv4']['address'] }}
-          --pod-network-cidr=192.168.0.0/16
-          --service-cidr=10.96.0.0/12
-          --cri-socket=unix:///run/containerd/containerd.sock
+          --kubernetes-version={{ kubernetes_version }}
+          --apiserver-advertise-address={{ ansible_host }}
+          --apiserver-bind-port={{ kubernetes_api_port }}
+          --pod-network-cidr={{ kubernetes_pod_cidr }}
+          --service-cidr={{ kubernetes_service_cidr }}
+          --cri-socket={{ containerd_cri_socket }}
         creates: /etc/kubernetes/admin.conf
+      when: not control_plane_config.stat.exists
       no_log: true
+
+    - name: Validate Kubernetes API server connectivity
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ kubernetes_api_port }}"
+        state: started
+        connect_timeout: "{{ kubernetes_api_connect_timeout }}"
+        timeout: "{{ kubernetes_node_ready_timeout }}"
+        msg: >-
+          Kubernetes API server is unreachable on
+          {{ inventory_hostname }}.
+          Verify kubelet, containerd and control-plane
+          component health.
+
+    - name: Validate Kubernetes API server readiness
+      ansible.builtin.command:
+        cmd: >-
+          kubectl
+          --kubeconfig=/etc/kubernetes/admin.conf
+          get --raw=/readyz
+      register: api_readiness
+      changed_when: false
+      check_mode: false
+      retries: 12
+      delay: 5
+      until:
+        - api_readiness.rc == 0
+        - api_readiness.stdout == 'ok'
