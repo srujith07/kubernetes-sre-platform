@@ -1,0 +1,41 @@
+---
+- name: Configure Kubernetes node hostnames
+  hosts: control_plane:workers
+  become: true
+  any_errors_fatal: true
+
+  tasks:
+    - name: Check whether Kubernetes is already initialized
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_config
+
+    - name: Prevent renaming existing Kubernetes nodes
+      ansible.builtin.assert:
+        that:
+          - not kubelet_config.stat.exists or
+            ansible_hostname == inventory_hostname
+        fail_msg: "Node already joined Kubernetes. Hostname migration required."
+
+    - name: Preserve hostname configuration across reboots
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-hostname.cfg
+        content: |
+          preserve_hostname: true
+          manage_etc_hosts: false
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Configure system hostname
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Configure cluster hostname resolution
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED KUBERNETES HOSTS"
+        block: |
+          {% for node in groups['control_plane'] + groups['workers'] %}
+          {{ hostvars[node]['ansible_host'] }} {{ node }}
+          {% endfor %}
