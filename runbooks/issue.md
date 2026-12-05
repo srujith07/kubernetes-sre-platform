@@ -962,6 +962,402 @@ to GitHub.
 
 ---
 
+## Issue 12 — Kubernetes Worker Registration Failure Due to Security Group Misconfiguration
+
+**Component:** AWS Security Groups / Kubernetes / Ansible
+
+**Date:** 2026-12-05
+
+**Status:** Resolved
+
+### Symptoms
+
+During the recreated Kubernetes cluster provisioning,
+both worker nodes failed to register with the control plane.
+
+The worker registration playbook successfully generated
+a temporary bootstrap token but failed during the
+kubeadm join operation on both workers.
+
+Observed Ansible error:
+
+```text
+TASK [Join Kubernetes cluster]
+
+fatal: [worker-02]: FAILED!
+fatal: [worker-01]: FAILED!
+```
+
+The detailed error output was intentionally hidden by
+the Ansible no_log configuration to protect sensitive
+bootstrap credentials.
+
+### Impact
+
+- Both worker nodes failed to register.
+- Kubernetes provisioning could not proceed.
+- Application deployment was blocked.
+- Worker registration experienced an extended timeout.
+
+The control-plane components remained operational.
+
+### Diagnostic Procedure
+
+#### Step 1: Identify the Failing Automation Stage
+
+Execute the worker registration playbook:
+
+```bash
+ansible-playbook -i inventory.ini playbooks/workers.yml
+```
+
+The execution confirmed:
+
+- Ansible connectivity was successful.
+- Bootstrap token generation was successful.
+- Worker registration failed on both nodes.
+
+The simultaneous failure suggested a shared infrastructure
+or connectivity issue.
+
+Sensitive output protection was retained throughout
+the investigation.
+
+#### Step 2: Validate Kubernetes API Connectivity
+
+Test connectivity from both workers to the control-plane
+private IP address on TCP port 6443.
+
+```bash
+ansible workers -i inventory.ini -m command -a "nc -vz -w 5 10.11.48.25 6443"
+```
+
+Observed result:
+
+```text
+worker-02 | FAILED | rc=1
+nc: connect to 10.11.48.25 port 6443 (tcp) timed out
+
+worker-01 | FAILED | rc=1
+nc: connect to 10.11.48.25 port 6443 (tcp) timed out
+```
+
+This confirmed that both workers were unable to establish
+TCP connections to the Kubernetes API server.
+
+The IP address above represents the control-plane address
+at the time of the incident.
+
+For future investigations, retrieve the current address
+from the generated Ansible inventory.
+
+#### Step 3: Verify AWS Authentication
+
+During infrastructure discovery, the AWS CLI reported:
+
+```text
+Error when retrieving token from sso:
+Token has expired and refresh failed
+```
+
+Renewed the existing SSO session:
+
+```bash
+aws sso login --profile sre --use-device-code
+```
+
+Authentication was restored without creating permanent
+AWS access keys or modifying IAM permissions.
+
+The expired SSO session was a secondary diagnostic
+obstacle, not the cause of the Kubernetes connectivity
+failure.
+
+#### Step 4: Verify Security Group Assignments
+
+Retrieved the security groups attached to running
+project instances:
+
+```bash
+aws ec2 describe-instances \
+  --profile sre \
+  --region eu-west-1 \
+  --filters \
+    "Name=tag:Project,Values=kubernetes-sre-platform" \
+    "Name=instance-state-name,Values=running" \
+  --query 'Reservations[].Instances[].{Name:Tags[?Key==`Name`]|[0].Value,SecurityGroups:SecurityGroups[].GroupName}' \
+  --output json
+```
+
+Confirmed the following assignments:
+
+| Node | Security Group |
+|---|---|
+| controlplane | sre-k8s-cluster-sg |
+| worker-01 | sre-k8s-cluster-sg |
+| worker-02 | sre-k8s-cluster-sg |
+
+All Kubernetes instances were attached to the expected
+security group.
+
+Incorrect security group assignment was therefore
+ruled out.
+
+#### Step 5: Inspect Security Group Inbound Rules
+
+Navigated to:
+
+AWS Console > VPC > Security Groups >
+sre-k8s-cluster-sg > Inbound Rules
+
+The existing configuration permitted:
+
+| Protocol | Port | Source |
+|---|---|---|
+| TCP | 22 | sre-management-sg |
+| TCP | 6443 | sre-management-sg |
+
+The self-referencing Kubernetes security group rule
+was missing.
+
+### Root Cause
+
+The Kubernetes security group did not permit inbound
+communication originating from its own member instances.
+
+Although TCP port 6443 was configured, its authorized
+source was exclusively the management security group.
+
+Consequently, the management node could administer
+the Kubernetes infrastructure, but the worker nodes
+could not connect to the control-plane API server.
+
+Attaching multiple EC2 instances to the same security
+group does not automatically authorize communication
+between them.
+
+An appropriate inbound rule must explicitly permit
+the traffic.
+
+### Failure Architecture
+
+```mermaid
+flowchart TD
+    M[Management Node]
+    CP[Control Plane]
+    W1[Worker 01]
+    W2[Worker 02]
+
+    M -->|SSH 22 Allowed| CP
+    M -->|API 6443 Allowed| CP
+    M -->|SSH 22 Allowed| W1
+    M -->|SSH 22 Allowed| W2
+
+    W1 -.->|API 6443 Blocked| CP
+    W2 -.->|API 6443 Blocked| CP
+```
+
+### Resolution
+
+Restored the self-referencing inbound rule in the
+Kubernetes security group.
+
+Final inbound configuration:
+
+Security group: `sre-k8s-cluster-sg`
+
+| Protocol | Port | Source | Purpose |
+|---|---|---|---|
+| TCP | 22 | sre-management-sg | Ansible administration |
+| TCP | 6443 | sre-management-sg | Kubernetes API administration |
+| All | All | sre-k8s-cluster-sg | Internal cluster communication |
+
+The management security group retained restricted SSH
+access from the trusted administrator public IP.
+
+No additional ports were exposed to the public internet.
+
+No Kubernetes resets, EC2 replacements or operating
+system changes were required to resolve this incident.
+
+### Restored Architecture
+
+```mermaid
+flowchart TD
+    A[SRE Workstation]
+
+    subgraph MSG["sre-management-sg"]
+        M[Management Node]
+    end
+
+    subgraph KSG["sre-k8s-cluster-sg"]
+        CP[Control Plane]
+        W1[Worker 01]
+        W2[Worker 02]
+
+        CP <-->|Internal Traffic| W1
+        CP <-->|Internal Traffic| W2
+        W1 <-->|Internal Traffic| W2
+    end
+
+    A -->|Restricted SSH 22| M
+    M -->|Private SSH 22| CP
+    M -->|Private SSH 22| W1
+    M -->|Private SSH 22| W2
+    M -->|Private API 6443| CP
+```
+
+### Post-Resolution Validation
+
+#### Step 1: Worker Registration
+
+Following the security group correction, both workers
+successfully registered with the control plane.
+
+```bash
+ansible control_plane -i inventory.ini -m command -a "kubectl get nodes -o wide"
+```
+
+Initially, both workers reported NotReady while
+node-level networking components initialized.
+
+#### Step 2: Wait for Node Readiness
+
+```bash
+ansible control_plane -i inventory.ini -m command -a "kubectl wait --for=condition=Ready nodes --all --timeout=180s"
+```
+
+Observed result:
+
+```text
+node/controlplane condition met
+node/worker-01 condition met
+node/worker-02 condition met
+```
+
+Final node status:
+
+| Node | Status |
+|---|---|
+| controlplane | Ready |
+| worker-01 | Ready |
+| worker-02 | Ready |
+
+#### Step 3: Validate System Components
+
+```bash
+ansible control_plane -i inventory.ini -m command -a "kubectl get pods -A -o wide"
+```
+
+Observed results:
+
+- 23 system Pods running and ready.
+- Zero container restarts.
+- Three Calico node agents running.
+- Three kube-proxy instances running.
+- Both CoreDNS replicas running.
+- All control-plane components operational.
+
+#### Step 4: Validate Functional Networking
+
+Temporary diagnostic Pods were created on both workers.
+
+Internal Kubernetes DNS resolution succeeded from
+both Pods.
+
+Direct bidirectional cross-node Pod communication
+was also validated.
+
+| Test | Result |
+|---|---|
+| Worker 01 DNS resolution | Successful |
+| Worker 02 DNS resolution | Successful |
+| Worker 01 to Worker 02 | 0% packet loss |
+| Worker 02 to Worker 01 | 0% packet loss |
+| Worker 01 to Worker 02 average RTT | 0.563 ms |
+| Worker 02 to Worker 01 average RTT | 0.744 ms |
+
+The complete validation procedure and recorded results
+are available in:
+
+[Cluster Health Check Runbook](cluster-health-check.md)
+
+### Preventive Actions
+
+#### Implemented
+
+- Restored the required self-referencing security
+  group rule.
+- Retained separate management and Kubernetes
+  security groups.
+- Documented the required network configuration.
+- Validated node readiness and functional networking.
+
+#### Planned Automation Improvements
+
+- Add worker-to-control-plane connectivity validation
+  before kubeadm join.
+- Dynamically retrieve the control-plane address
+  from Ansible inventory.
+- Use bounded connection timeouts.
+- Fail early with meaningful diagnostic messages.
+- Generate bootstrap tokens only when workers
+  require registration.
+- Retain sensitive credential protection.
+- Incorporate network prerequisite validation into
+  the master provisioning workflow.
+- Manage security group configuration through
+  Terraform in a future implementation.
+
+### Security Considerations
+
+The self-referencing rule permits broad internal
+communication between Kubernetes nodes.
+
+This configuration is intentionally used for the current
+lab architecture and selected Calico networking mode.
+
+It is not equivalent to exposing all ports publicly.
+
+Future production-oriented improvements may include:
+
+- Separate control-plane and worker security groups.
+- Explicit infrastructure port restrictions.
+- Kubernetes NetworkPolicies.
+- Automated network configuration validation.
+- Infrastructure configuration drift detection.
+
+### Lessons Learned
+
+- An open port does not guarantee connectivity
+  from every source.
+- Security group membership alone does not permit
+  communication between instances.
+- Successful Ansible connectivity does not guarantee
+  Kubernetes API connectivity between nodes.
+- Validate network prerequisites before executing
+  dependent automation.
+- Use bounded diagnostic timeouts.
+- Protect sensitive bootstrap credentials during
+  troubleshooting.
+- Distinguish secondary authentication failures from
+  the actual infrastructure root cause.
+- Avoid destructive recovery actions when a targeted
+  configuration correction is sufficient.
+- Convert operational incidents into preventive
+  automation improvements.
+
+### Incident Outcome
+
+Resolved successfully through a targeted AWS security
+group configuration correction.
+
+All three Kubernetes nodes subsequently reached Ready
+status, system components were healthy, and functional
+DNS and cross-node Pod communication tests passed.
+
+
+---
 ## Incident Summary
 
 | ID | Component | Issue | Status |
@@ -971,12 +1367,13 @@ to GitHub.
 | 03 | Bash / SSH | Incorrect fingerprint comparison | Resolved |
 | 04 | Containerd | Missing configuration directory | Resolved |
 | 05 | Ansible | Repository configuration warning | Resolved |
-| 06 | Calico / AWS | Cross-node networking and DNS failure | Resolved on initial cluster |
+| 06 | Calico / AWS | Cross-node networking and DNS failure | Resolved and revalidated on rebuilt cluster |
 | 07 | AWS Security Groups | Workstation IP change | Resolved |
 | 08 | SSH / Kubernetes | Tunnel API connectivity failure | Mitigated |
 | 09 | Kubernetes / Ansible | Incorrect hostname provisioning order | Workflow corrected |
 | 10 | kubeadm / Calico | Incomplete cluster reset cleanup | Mitigated |
 | 11 | Git | Missing author identity | Resolved |
+| 12 | AWS Security Groups / Kubernetes | Worker registration failure due to missing self-referencing security group rule | Resolved |
 
 ## Outstanding Maintenance
 
