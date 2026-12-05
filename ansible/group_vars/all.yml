@@ -1,0 +1,29 @@
+---
+# Centralized Kubernetes infrastructure configuration.
+# Versions are based on the validated cluster deployment.
+# Component upgrades must follow a controlled upgrade procedure.
+
+# Kubernetes version configuration
+kubernetes_version: "v1.36.7"
+kubernetes_repository_version: "v1.36"
+kubernetes_package_version: "1.36.7-1.1"
+
+# Container runtime configuration
+containerd_version: "2.2.1"
+containerd_package_version: "2.2.1-0ubuntu1~24.04.4"
+containerd_cri_socket: "unix:///run/containerd/containerd.sock"
+
+# Calico networking configuration
+calico_version: "v3.33.1"
+calico_url: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests"
+
+# Kubernetes network configuration
+kubernetes_pod_cidr: "192.168.0.0/16"
+kubernetes_service_cidr: "10.96.0.0/12"
+kubernetes_api_port: 6443
+
+# Worker registration configuration
+kubernetes_bootstrap_token_ttl: "15m"
+kubernetes_api_connect_timeout: 5
+kubernetes_api_wait_timeout: 15
+kubernetes_node_ready_timeout: 180

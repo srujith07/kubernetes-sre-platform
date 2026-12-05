@@ -2,11 +2,40 @@
 - name: Install Kubernetes components
   hosts: all
   become: true
+  any_errors_fatal: true
 
   vars:
-    kubernetes_version: "v1.36"
+    kubernetes_packages:
+      - kubeadm
+      - kubelet
+      - kubectl
 
   tasks:
+    - name: Gather installed package information
+      ansible.builtin.package_facts:
+        manager: apt
+
+    - name: Prevent unintended Kubernetes version changes
+      ansible.builtin.assert:
+        that:
+          - >-
+            item not in ansible_facts.packages or
+            ansible_facts.packages[item][0].version
+            == kubernetes_package_version
+        fail_msg: >-
+          Kubernetes package version mismatch on
+          {{ inventory_hostname }} for {{ item }}.
+          Installed version:
+          {{ ansible_facts.packages[item][0].version
+             if item in ansible_facts.packages
+             else 'Not installed' }}.
+          Expected version: {{ kubernetes_package_version }}.
+          Use a controlled Kubernetes upgrade procedure.
+        success_msg: >-
+          Package version validation passed for
+          {{ item }} on {{ inventory_hostname }}.
+      loop: "{{ kubernetes_packages }}"
+
     - name: Install repository dependencies
       ansible.builtin.apt:
         name:
@@ -20,11 +49,13 @@
       ansible.builtin.file:
         path: /etc/apt/keyrings
         state: directory
+        owner: root
+        group: root
         mode: '0755'
 
     - name: Download Kubernetes repository signing key
       ansible.builtin.get_url:
-        url: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_version }}/deb/Release.key"
+        url: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_repository_version }}/deb/Release.key"
         dest: /etc/apt/keyrings/kubernetes-apt-keyring.asc
         mode: '0644'
 
@@ -37,7 +68,7 @@
       ansible.builtin.deb822_repository:
         name: kubernetes
         types: deb
-        uris: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_version }}/deb/"
+        uris: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_repository_version }}/deb/"
         suites: /
         signed_by: /etc/apt/keyrings/kubernetes-apt-keyring.asc
         state: present
@@ -45,19 +76,38 @@
     - name: Update APT package index
       ansible.builtin.apt:
         update_cache: true
-    - name: Install Kubernetes packages
+        cache_valid_time: 3600
+
+    - name: Install exact Kubernetes package versions
       ansible.builtin.apt:
         name:
-          - kubeadm
-          - kubelet
-          - kubectl
+          - "kubeadm={{ kubernetes_package_version }}"
+          - "kubelet={{ kubernetes_package_version }}"
+          - "kubectl={{ kubernetes_package_version }}"
         state: present
+        allow_downgrade: false
+        allow_change_held_packages: false
 
     - name: Hold Kubernetes package versions
       ansible.builtin.dpkg_selections:
         name: "{{ item }}"
         selection: hold
-      loop:
-        - kubeadm
-        - kubelet
-        - kubectl
+      loop: "{{ kubernetes_packages }}"
+
+    - name: Refresh installed package information
+      ansible.builtin.package_facts:
+        manager: apt
+
+    - name: Validate installed Kubernetes package versions
+      ansible.builtin.assert:
+        that:
+          - item in ansible_facts.packages
+          - ansible_facts.packages[item][0].version == kubernetes_package_version
+        fail_msg: >-
+          Kubernetes package validation failed for
+          {{ item }} on {{ inventory_hostname }}.
+          Expected version: {{ kubernetes_package_version }}.
+        success_msg: >-
+          {{ item }} version {{ kubernetes_package_version }}
+          successfully validated on {{ inventory_hostname }}.
+      loop: "{{ kubernetes_packages }}"
