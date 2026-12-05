@@ -5,6 +5,11 @@
 Ansible automates the configuration and deployment of a
 three-node Kubernetes cluster hosted on AWS EC2.
 
+The rebuilt cluster is operational and has passed node readiness,
+system component health, DNS and bidirectional cross-node Pod
+communication checks. The revised worker registration playbook
+has also passed an existing-cluster idempotency test.
+
 The automation focuses on:
 
 - Secure infrastructure administration.
@@ -43,6 +48,18 @@ flowchart TD
 | AWS CLI Profile | sre |
 
 The management node is not part of the Kubernetes cluster.
+
+Administrative SSH access is centralized through the management
+node. Direct public SSH access to Kubernetes nodes has been removed.
+
+The management security group permits SSH from trusted administrator
+public IP addresses. The Kubernetes security group permits private
+SSH and API access from the management security group and internal
+cluster traffic through a self-referencing rule.
+
+Direct kubectl and Helm access from the management node is planned.
+Currently, kubectl commands are executed on the control plane through
+Ansible.
 
 ## 3. Management Node Prerequisites
 
@@ -132,7 +149,11 @@ The discovery script performs the following operations:
 6. Retrieves trusted SSH fingerprints from AWS console output.
 7. Compares trusted fingerprints with live ED25519 host keys.
 8. Registers verified keys in known_hosts.
-9. Generates the Ansible inventory.
+9. Generates the Ansible inventory after all hosts are verified.
+
+The script expects exactly one control-plane instance and at least
+one worker. Unexpected SSH host key conflicts abort discovery rather
+than silently trusting a changed identity.
 
 ### Execute Discovery
 
@@ -227,6 +248,11 @@ ansible all -i inventory.ini -m command -a "cat /etc/hosts"
 
 Hostname configuration must occur before Kubernetes
 initialization.
+
+On an initialized node, the safety assertion permits execution only
+when its existing hostname matches the inventory hostname. This
+allows the managed /etc/hosts block to be refreshed during worker
+expansion without renaming existing Kubernetes nodes.
 
 ### Step 2: Configure OS Prerequisites
 
@@ -339,15 +365,74 @@ ansible-playbook -i inventory.ini playbooks/workers.yml
 
 Responsibilities:
 
-- Generate a temporary kubeadm join token.
-- Retrieve worker registration information.
-- Join worker nodes to the Kubernetes cluster.
-- Protect sensitive token output.
-- Prevent unnecessary repeated node registration.
+- Check for existing /etc/kubernetes/kubelet.conf on each worker.
+- Validate TCP connectivity to the dynamically discovered control-plane API.
+- Identify uninitialized workers in a temporary Ansible group.
+- Generate a temporary kubeadm join token only when required.
+- Join only workers requiring registration.
+- Protect sensitive token output using no_log.
+- Report registration failures without exposing bootstrap credentials.
+- Wait for every expected worker to become Ready.
+
+#### Preventive Connectivity Validation
+
+| Parameter | Configuration |
+|---|---|
+| API endpoint | Control-plane private IP from inventory |
+| API port | TCP 6443 |
+| Connection timeout | 5 seconds |
+| Overall connectivity wait timeout | 15 seconds |
+| Bootstrap token TTL | 15 minutes |
+| Readiness timeout | 180 seconds per worker |
+
+The precheck addresses the worker registration incident caused by a
+missing self-referencing Kubernetes security group rule. Ansible SSH
+connectivity alone does not establish worker-to-API connectivity.
+
+#### Conditional Registration and Idempotency
+
+```mermaid
+flowchart TD
+    A[Check kubelet configuration] --> B[Validate API connectivity]
+    B --> C{Any workers require registration?}
+    C -->|Yes| D[Generate temporary join command]
+    D --> E[Join pending workers only]
+    C -->|No| F[Skip token and join]
+    E --> G[Validate expected worker readiness]
+    F --> G
+```
+
+The temporary workers_pending_join group exists only during playbook
+execution and does not modify inventory.ini.
+
+On 2026-12-05, the revised playbook was executed against the existing
+healthy cluster.
+
+| Validation | Observed result |
+|---|---|
+| Worker API connectivity | Passed on both workers |
+| Bootstrap token generation | Skipped |
+| Existing worker registration | Skipped |
+| Worker readiness | Passed for both workers |
+| Changed tasks | 0 on all hosts |
+| Unreachable hosts | 0 |
+| Failed tasks | 0 |
+
+This validates the existing-cluster execution path. Fresh registration
+and deliberate connectivity failure paths have not yet been tested
+with the revised playbook.
+
+The presence of kubelet.conf is a local initialization indicator,
+not proof of valid cluster membership. The readiness check helps
+identify discrepancies; stale credential recovery remains manual.
 
 ## 9. Cluster Health Validation
 
 ### Verify Node Readiness
+
+```bash
+ansible control_plane -i inventory.ini -m command -a "kubectl wait --for=condition=Ready nodes --all --timeout=180s"
+```
 
 ```bash
 ansible control_plane -i inventory.ini -m command -a "kubectl get nodes -o wide"
@@ -418,6 +503,36 @@ ansible control_plane -i inventory.ini -m command -a "kubectl delete pod dns-tes
 Successful DNS resolution provides a functional check
 of internal service discovery and pod networking.
 
+### Validate Cross-Node Networking
+
+Use temporary diagnostic Pods scheduled on different workers to
+validate DNS and direct Pod-to-Pod communication in both directions.
+The detailed procedure, including placement and cleanup commands,
+is maintained in the [Cluster Health Check Runbook](../runbooks/cluster-health-check.md).
+
+### Observed Cluster Health
+
+Validation date: 2026-12-05
+
+| Validation | Observed result |
+|---|---|
+| Node readiness | 3/3 Ready |
+| System Pods | 23/23 Running and Ready |
+| Container restarts | 0 |
+| Calico node agents | 3/3 Running |
+| CoreDNS replicas | 2/2 Running |
+| kube-proxy | 3/3 Running |
+| DNS resolution from both workers | Successful |
+| Cross-node Pod communication | Successful in both directions |
+
+| Direction | Packets sent | Packets received | Packet loss | Average RTT |
+|---|---:|---:|---:|---:|
+| worker-01 to worker-02 | 4 | 4 | 0% | 0.563 ms |
+| worker-02 to worker-01 | 4 | 4 | 0% | 0.744 ms |
+
+These measurements are a small functional diagnostic sample, not a
+performance benchmark or service-level objective.
+
 ## 10. Component Versions
 
 | Component | Version |
@@ -464,6 +579,11 @@ network addressing conflicts.
 - Sensitive output protection using no_log.
 - Restricted credential file permissions.
 - SSH host fingerprint verification.
+- Bounded worker API connectivity checks using wait_for.
+- Dynamic grouping using group_by.
+- Conditional bootstrap token generation.
+- Registration error handling using block and rescue.
+- Inventory-driven readiness validation using loops.
 
 ## 13. Infrastructure Rebuild
 
@@ -487,6 +607,74 @@ replacement infrastructure.
 This validates the reuse of automation across different
 EC2 instances without manually updating node IP addresses.
 
+The rebuilt cluster passed readiness and functional networking
+validation. A missing security group self-reference was corrected
+without resetting the cluster. Preventive connectivity checks were
+then introduced and validated on the existing cluster.
+
+### Future Worker Expansion
+
+The following is the intended workflow for adding a fresh worker,
+for example worker-03. It has not yet been tested end to end.
+
+1. Launch an EC2 instance using the existing Kubernetes VPC, subnet,
+   security group, compatible OS and authorized SSH credentials.
+2. Disable source/destination checking on the new Kubernetes instance.
+3. Apply the required tags:
+
+| Tag | Example value |
+|---|---|
+| Name | worker-03 |
+| Project | kubernetes-sre-platform |
+| Role | worker |
+| ManagedBy | ansible |
+
+4. Regenerate inventory and verify connectivity from the ansible directory:
+
+```bash
+./scripts/verify-host-keys.sh
+ansible all -i inventory.ini -m ping
+```
+
+5. Configure hostnames across the inventory to refresh the managed
+   /etc/hosts block on existing nodes as well as the new worker:
+
+```bash
+ansible-playbook -i inventory.ini playbooks/hostnames.yml
+```
+
+6. Prepare only the new worker:
+
+```bash
+ansible-playbook -i inventory.ini playbooks/prerequisites.yml --limit worker-03
+ansible-playbook -i inventory.ini playbooks/containerd.yml --limit worker-03
+ansible-playbook -i inventory.ini playbooks/kubernetes.yml --limit worker-03
+```
+
+Before joining, verify that the installed Kubernetes version is
+compatible with the existing control plane. Exact package version
+pinning is not yet implemented; a later repository update could
+otherwise install a different patch version.
+
+7. Run worker registration without limiting the playbook to the new
+   worker, because it also needs the control-plane host for token
+   generation and readiness validation:
+
+```bash
+ansible-playbook -i inventory.ini playbooks/workers.yml
+```
+
+8. Validate node readiness, Calico and kube-proxy DaemonSet coverage,
+   DNS and bidirectional Pod connectivity using the health runbook.
+
+Existing workers are expected to skip registration. Their managed
+/etc/hosts entries may change during hostname configuration. Normal
+DaemonSet reconciliation should install the required node-level
+components on the new worker without reinstalling Calico.
+
+Do not rerun control-plane initialization or reset existing workers
+as part of ordinary worker expansion.
+
 ## 14. Current Deployment Progress
 
 - [x] Configure centralized management node
@@ -501,10 +689,20 @@ EC2 instances without manually updating node IP addresses.
 - [x] Install Kubernetes components
 - [x] Initialize Kubernetes control plane
 - [x] Configure kubeconfig
-- [ ] Install Calico on rebuilt cluster
-- [ ] Join worker nodes to rebuilt cluster
-- [ ] Validate three-node cluster readiness
-- [ ] Validate Kubernetes DNS resolution
+- [x] Install Calico on rebuilt cluster
+- [x] Join worker nodes to rebuilt cluster
+- [x] Remove direct public SSH access to Kubernetes nodes
+- [x] Validate three-node cluster readiness
+- [x] Validate Kubernetes DNS resolution
+- [x] Validate bidirectional cross-node Pod communication
+- [x] Implement worker API connectivity prechecks
+- [x] Implement conditional bootstrap token generation
+- [x] Validate revised worker playbook on existing cluster
+- [ ] Test revised playbook with a fresh worker
+- [ ] Test deliberate worker API connectivity failure
+- [ ] Create master provisioning playbook
+- [ ] Configure kubectl on management node
+- [ ] Install Helm on management node
 
 ## 15. Current Limitations and Future Improvements
 
@@ -515,6 +713,11 @@ EC2 instances without manually updating node IP addresses.
 - Fully automated end-to-end provisioning is not yet implemented.
 - Kubernetes administrator access requires further RBAC refinement.
 - Management node failure requires manual recovery.
+- Worker initialization detection relies on local kubelet configuration.
+- Revised worker registration and failure paths remain untested.
+- Additional worker expansion has not yet been validated end to end.
+- Broad self-referencing cluster security group and unrestricted egress
+  remain intentional lab limitations.
 
 Planned improvements include:
 
@@ -524,10 +727,15 @@ Planned improvements include:
 - Dedicated management-to-cluster SSH credentials.
 - Automated post-deployment health validation.
 - Terraform-based AWS infrastructure provisioning.
+- Automated worker expansion validation.
+- Automated security group configuration drift detection.
+- Controlled testing of worker connectivity failure and recovery.
 
 ## 16. Next Milestones
 
-- Complete Kubernetes cluster rebuild and validation.
+- Align the main project README with the validated cluster state.
+- Create a master provisioning playbook and validate orchestration.
+- Centralize component versions and improve installation reproducibility.
 - Configure Helm and kubectl on the management node.
 - Deploy Argo CD.
 - Implement GitOps application delivery.
@@ -543,3 +751,5 @@ Planned improvements include:
 - [IAM Setup](../infrastructure/aws/iam-setup.md)
 - [Troubleshooting Runbook](../runbooks/issue.md)
 - [Best Practices](../runbooks/bestpractices.md)
+- [Cluster Health Check Runbook](../runbooks/cluster-health-check.md)
+- [Project Overview](../README.md)
