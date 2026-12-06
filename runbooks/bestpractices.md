@@ -63,6 +63,8 @@ flowchart TD
     B --> C[AWS CLI]
     B --> D[Ansible]
     B --> E[Git]
+    B --> I[kubectl]
+    I -->|Private HTTPS TCP 6443| J[Kubernetes API]
 
     C --> F[AWS EC2 API]
     D -->|Private SSH| G[Kubernetes Nodes]
@@ -78,6 +80,9 @@ flowchart TD
   security groups.
 - Inventory and automation configuration remain centralized.
 - The management node is not a Kubernetes cluster member.
+- kubectl is installed at the matching cluster version and held.
+- Direct authenticated Kubernetes API access over the private network
+  has been validated from the management node.
 
 ### Engineering Rationale
 
@@ -190,8 +195,8 @@ before replacing trusted entries.
   management and Kubernetes infrastructure.
 - The management node's initially accepted host
   fingerprint requires independent verification.
-- Direct public SSH access to Kubernetes nodes has
-  not yet been removed.
+- Direct public SSH access to Kubernetes nodes has been removed.
+  Management-node SSH access remains restricted to trusted source IPs.
 
 ---
 
@@ -271,7 +276,11 @@ implemented as Infrastructure as Code.
 | Dynamic templating | Jinja2-based /etc/hosts configuration |
 | Dependency management | Explicit installation of required package dependencies |
 | Sensitive output protection | no_log for kubeadm initialization and worker registration tasks |
-| Error propagation | any_errors_fatal in hostname configuration |
+| Error propagation | any_errors_fatal across provisioning plays |
+| Orchestration | site.yml imports eight modular playbooks in dependency order |
+| Centralized configuration | group_vars/all.yml defines versions, network ranges and timeouts |
+| Package safety | Exact package versions, holds and mismatch assertions |
+| Readiness validation | API readiness, runtime service and socket, Calico agents and expected nodes |
 | Maintainability | Reusable playbooks without hardcoded individual node addresses |
 
 ### Automation Principles
@@ -295,8 +304,53 @@ execution without unnecessary configuration changes.
 Where appropriate, declarative modules, file existence
 checks and conditional task execution are used.
 
-Full end-to-end idempotency testing across every
-playbook remains a future improvement.
+The complete master playbook has passed a dry run and actual
+execution against the existing healthy three-node cluster.
+
+| Node | Dry-run OK | Actual OK | Actual changed | Actual failed |
+|---|---:|---:|---:|---:|
+| controlplane | 73 | 76 | 0 | 0 |
+| worker-01 | 45 | 46 | 0 | 0 |
+| worker-02 | 45 | 46 | 0 | 0 |
+| Total | 163 | 168 | 0 | 0 |
+
+Both runs reported zero unreachable hosts and zero changes.
+This demonstrates existing-cluster idempotency for the tested state,
+not universal idempotency or a validated fresh deployment.
+APT cache refreshes can legitimately report changes on later runs.
+
+### Master Provisioning and Failure Handling
+
+From the ansible directory, after preparing AWS infrastructure
+and authenticating to AWS:
+
+```bash
+./scripts/verify-host-keys.sh && ansible-playbook -i inventory.ini site.yml
+```
+
+The discovery command must succeed before orchestration starts.
+The master playbook validates topology and SSH connectivity,
+imports the eight playbooks, waits for expected nodes to become
+Ready and displays node and system Pod status.
+
+For an existing cluster, review the syntax and dry-run results
+before applying changes:
+
+```bash
+ansible-playbook -i inventory.ini site.yml --syntax-check
+ansible-playbook -i inventory.ini site.yml --check
+```
+
+Check mode is not a full simulation: read-only validation tasks
+may execute against live state, and some tasks are skipped.
+A fresh cluster may fail check mode because prerequisite resources
+do not yet exist. Fail-fast execution stops subsequent work but
+does not roll back changes already made. Do not limit the master
+playbook to a single worker; its plays depend on the control plane.
+
+Fresh master-playbook provisioning, additional worker expansion
+and deliberate failure paths remain untested. Functional DNS and
+cross-node networking checks remain separate runbook procedures.
 
 ---
 
@@ -346,13 +400,21 @@ explicit provisioning prerequisite.
 
 - Use kubeadm for automated cluster initialization.
 - Maintain consistent Kubernetes versions across nodes.
-- Hold Kubernetes packages to prevent unintended upgrades.
+- Install exact Kubernetes and containerd package versions and hold
+  them to prevent unintended upgrades.
+- Reject mismatched installed package versions before installation.
+- Validate installed package versions, containerd service state and
+  CRI socket existence. Socket existence alone does not prove CRI health.
 - Configure containerd with the systemd cgroup driver.
 - Persist required kernel modules across reboots.
 - Persist required networking parameters.
 - Disable swap for the selected Kubernetes configuration.
 - Use private IPv4 addresses for control-plane communication.
 - Protect administrator kubeconfig with restricted permissions.
+- Validate control-plane API readiness and configured kubectl access.
+- Validate Calico installation state, node image version and DaemonSet readiness.
+- Check worker API connectivity before generating bootstrap credentials.
+- Validate that active swap is disabled after applying prerequisites.
 - Generate short-lived worker bootstrap tokens dynamically.
 - Protect sensitive Ansible task output using no_log.
 - Configure node hostnames before Kubernetes initialization.
@@ -363,7 +425,8 @@ explicit provisioning prerequisite.
 flowchart TD
     A[Discover EC2 Instances] --> B[Verify SSH Host Keys]
     B --> C[Generate Inventory]
-    C --> D[Configure Hostnames]
+    C --> P[Validate Inventory and SSH]
+    P --> D[Configure Hostnames]
     D --> E[Configure OS Prerequisites]
     E --> F[Install Containerd]
     F --> G[Install Kubernetes Components]
@@ -371,7 +434,8 @@ flowchart TD
     H --> I[Configure Kubeconfig]
     I --> J[Install Calico]
     J --> K[Join Workers]
-    K --> L[Validate Cluster]
+    K --> L[Validate Expected Node Readiness]
+    L --> M[Review System Pods and Run Functional Checks]
 ```
 
 ### Version Management
@@ -382,13 +446,50 @@ flowchart TD
 | Consistent Kubernetes versions across nodes | Validated |
 | Kubernetes package version holds | Implemented |
 | Version-specific Calico manifests | Implemented |
-| Exact package version pinning | Planned |
+| Exact Kubernetes and containerd package version pinning | Implemented and validated on existing cluster |
+| Containerd package hold | Implemented |
+| Centralized version variables | Implemented |
+| Management-node kubectl package pin and hold | Implemented |
 | Ansible collection version pinning | Planned |
 | Helm chart version pinning | Planned |
 
-Package version holds prevent unintended upgrades
-but do not guarantee that fresh installations
-retrieve identical package versions.
+The shared configuration is maintained in `ansible/group_vars/all.yml`.
+
+| Component | Validated version | Exact APT package version |
+|---|---|---|
+| Kubernetes (kubeadm, kubelet, kubectl) | v1.36.7 | 1.36.7-1.1 |
+| Containerd | 2.2.1 | 2.2.1-0ubuntu1~24.04.4 |
+| Calico node image | v3.33.1 | Not applicable |
+
+The management-node kubectl package is separately installed at
+1.36.7-1.1 and held. Exact package selection improves reproducibility,
+but repository retention and transitive dependencies are not guaranteed.
+Package holds and version assertions are safety controls, not a
+substitute for a controlled upgrade procedure and compatibility testing.
+Calico validation checks its installation state, node image and agent
+readiness; it does not reconcile all configuration or component versions.
+
+### Secure Kubernetes Administration
+
+The management node uses the existing verified Ansible SSH connection
+to retrieve the control-plane user's kubeconfig via `ansible.builtin.fetch`.
+The local `~/.kube` directory is restricted to mode `0700` and its
+`config` file to `0600`. The credential remains outside the Git repository.
+
+Direct `kubectl get nodes -o wide` and `kubectl get pods -A` queries
+from the management node succeeded over the private API endpoint.
+All three nodes and 23 system Pods were Ready, with zero restarts.
+TLS verification must remain enabled; never bypass certificate checks
+to resolve connectivity problems. The direct `/readyz` response was not
+included in the recorded management-node output; the control-plane
+readiness check passed during master orchestration.
+
+The current kubeconfig grants administrator privileges. Dedicated
+least-privilege Kubernetes identities, credential rotation and access
+auditing remain future improvements. AWS SSO permissions do not limit
+Kubernetes privileges granted by this kubeconfig.
+See [Management Node Architecture](../infrastructure/aws/management-node.md)
+for installation and credential transfer procedures.
 
 ---
 
@@ -496,11 +597,16 @@ flowchart TD
 - Remove temporary diagnostic workloads after testing.
 - Record incidents and lessons learned in runbooks.
 
-Cluster networking and DNS checks were successfully
-validated on the initial cluster.
+Cluster networking and DNS checks were successfully validated on
+the rebuilt cluster, including DNS resolution from both workers
+and bidirectional cross-node Pod connectivity with zero packet loss
+in the recorded four-packet tests in each direction. These are
+functional diagnostics, not performance benchmarks or SLOs.
 
-Equivalent validation remains pending on the
-replacement cluster.
+The master playbook validates expected node readiness and displays
+Pod status; it does not automatically assert every Pod is healthy or
+execute the functional networking tests. See the
+[Cluster Health Check Runbook](cluster-health-check.md).
 
 ### Diagnostic Principles
 
@@ -584,6 +690,7 @@ as a confirmed root cause resolution.
 | Late hostname configuration | Hostname provisioning before Kubernetes initialization |
 | Incomplete kubeadm reset cleanup | Replacement of disposable infrastructure and planned teardown improvements |
 | Git author identity failure | Explicit management environment prerequisites |
+| Worker registration blocked by missing security group self-reference | Bounded worker-to-API prechecks and conditional token generation |
 
 Troubleshooting experience should improve future
 automation rather than remain only a historical record.
@@ -646,15 +753,15 @@ objectives, security and infrastructure costs.
 | Manual EC2 provisioning | Terraform-based Infrastructure as Code |
 | Shared Kubernetes security group | Granular, role-specific network rules |
 | Unrestricted outbound rules | Restricted outbound connectivity |
-| Direct public SSH access to Kubernetes nodes | Management-only administrative access |
+| Management-only cluster SSH access | Independently managed credentials and centralized access auditing |
 | EC2 console-based SSH verification | Centralized SSH certificate authority |
 | Reused SSH credentials | Separate credentials and automated rotation |
 | Interactive AWS SSO | Dedicated machine identity for unattended automation |
 | Shared AWS account | Separate management and workload accounts where appropriate |
 | Region-restricted EC2 read permissions | Further resource-level restrictions where supported |
 | Administrator kubeconfig | Least-privilege Kubernetes RBAC |
-| Individual playbook execution | Automated orchestration and validation |
-| Partial version pinning | Reproducible dependency and package version management |
+| Master playbook validated on existing cluster | Tested fresh provisioning, failure recovery and functional health automation |
+| Exact Kubernetes and containerd package pinning | Pin supporting dependencies and retain verified artifacts |
 | Manual recovery procedures | Tested backup and disaster recovery automation |
 
 These improvements are architectural options rather
@@ -723,10 +830,11 @@ successfully deployed and validated.
 - Kubernetes resource requests and limits.
 - Readiness and liveness probes.
 - Network policies and workload-level access controls.
-- Automated post-deployment health checks.
-- Master Ansible orchestration playbook.
-- Ansible dependency requirements file.
-- Exact software and chart version pinning.
+- Automated functional post-deployment health checks beyond existing node readiness checks.
+- Fresh master-playbook provisioning and deliberate failure-path validation.
+- Additional worker expansion testing.
+- Ansible dependency requirements file and collection version pinning.
+- Supporting software and Helm chart version pinning.
 - Infrastructure provisioning through Terraform.
 - Least-privilege Kubernetes access.
 - Backup and restore validation.
@@ -769,3 +877,4 @@ of the Kubernetes SRE platform:
 - [AWS CLI and SSH Automation](../infrastructure/aws/cli-and-ssh-setup.md)
 - [Ansible Infrastructure Automation](../ansible/README.md)
 - [Infrastructure Issues and Resolutions](issue.md)
+- [Cluster Health Check Runbook](cluster-health-check.md)
