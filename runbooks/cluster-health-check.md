@@ -38,7 +38,10 @@ of complete cluster health.
 | Configuration Management | Ansible |
 
 All validation commands are executed from the centralized
-management node.
+management node. Host-level checks use Ansible over verified SSH;
+Kubernetes resource checks use local kubectl over the private API
+endpoint with authenticated TLS. The administrator kubeconfig is
+stored outside the repository at `~/.kube/config`.
 
 ## 3. Health Validation Architecture
 
@@ -47,6 +50,7 @@ flowchart TD
     A[SRE Management Node] -->|Ansible SSH| B[Control Plane]
     A -->|Ansible SSH| C[Worker 01]
     A -->|Ansible SSH| D[Worker 02]
+    A -->|kubectl private HTTPS 6443| F[Kubernetes API Server]
 
     B --> E[CoreDNS]
     B --> F[Kubernetes API Server]
@@ -75,7 +79,66 @@ ansible-inventory -i inventory.ini --graph
 ```
 
 Ensure that the inventory contains the control plane and
-both worker nodes.
+both worker nodes. If infrastructure has changed, regenerate the
+inventory using `./scripts/verify-host-keys.sh` and stop if verification
+fails. Renew the AWS SSO session if necessary.
+
+### 4.1 Validate Local Kubernetes Access
+
+```bash
+kubectl version --client
+apt-mark showhold
+stat -c '%a %n' ~/.kube ~/.kube/config
+kubectl config current-context
+kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}'; echo
+kubectl config view --minify -o jsonpath='{.clusters[0].cluster.insecure-skip-tls-verify}'; echo
+kubectl --request-timeout=15s get --raw='/readyz'
+```
+
+Expected client version: v1.36.7; kubectl is held, the kubeconfig
+directory has permissions 700 and the file has permissions 600.
+Confirm the intended cluster context and private HTTPS API endpoint.
+The insecure-skip-tls-verify field must be absent or false. The readiness
+endpoint should return `ok`. Never disable TLS verification to resolve
+connectivity or certificate errors. Do not print raw kubeconfig or
+credential data. The current kubeconfig grants administrator privileges;
+least-privilege access remains a future improvement.
+
+If direct access fails, investigate the management-to-API network path,
+context, certificate validity and credentials. For comparison, use the
+existing verified SSH path to the control plane:
+
+```bash
+ansible control_plane -i inventory.ini -m command -a "kubectl get --raw=/readyz"
+```
+
+### 4.2 Validate Provisioning Automation (when required)
+
+```bash
+ansible-playbook -i inventory.ini site.yml --syntax-check
+ansible-playbook -i inventory.ini site.yml --check
+```
+
+Check mode is intended here for the existing configured cluster. It
+is not a complete simulation of a fresh deployment; some tasks are
+skipped and read-only live checks explicitly execute. Review predicted
+changes and failures before any actual execution.
+
+For an approved provisioning or reconciliation operation, run:
+
+```bash
+./scripts/verify-host-keys.sh && ansible-playbook -i inventory.ini site.yml
+```
+
+Do not run the master playbook merely to inspect cluster health. It is
+a configuration-changing workflow when drift exists. Do not limit the
+master playbook to a single worker. Its cross-host dependencies require
+the full inventory. The master playbook validates expected node readiness
+and displays Pod status; it does not automatically assert every system
+Pod is healthy or run the functional networking tests below.
+
+Fail-fast behavior stops further execution on critical errors but does
+not roll back changes already made.
 
 ## 5. Infrastructure Connectivity
 
@@ -147,18 +210,38 @@ Expected result:
 active
 ```
 
+### 7.1 Validate Installed Versions and Runtime Socket
+
+```bash
+ansible all -i inventory.ini -m command -a "dpkg-query -W containerd kubeadm kubelet kubectl"
+ansible all -i inventory.ini -m command -a "apt-mark showhold"
+ansible all -i inventory.ini -m ansible.builtin.stat -a "path=/run/containerd/containerd.sock"
+```
+
+Compare installed packages against `ansible/group_vars/all.yml`:
+
+| Package | Expected package version |
+|---|---|
+| containerd | 2.2.1-0ubuntu1~24.04.4 |
+| kubeadm, kubelet, kubectl | 1.36.7-1.1 |
+
+All four packages should be held on Kubernetes nodes. The socket should
+exist and report `issock: true`. Service activity and socket existence
+alone do not prove that the CRI API is functioning. Investigate runtime
+and kubelet logs if readiness or workload creation fails.
+
 ## 8. Kubernetes Node Readiness
 
 Retrieve the registered Kubernetes nodes:
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get nodes -o wide"
+kubectl get nodes -o wide
 ```
 
-Wait for all registered nodes to become Ready:
+Wait for all expected nodes to become Ready (adjust names if inventory changes):
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl wait --for=condition=Ready nodes --all --timeout=180s"
+kubectl wait --for=condition=Ready node/controlplane node/worker-01 node/worker-02 --timeout=180s
 ```
 
 Verify that all three expected nodes are registered and Ready.
@@ -180,7 +263,7 @@ does not independently validate application networking.
 Retrieve all system workloads:
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get pods -A -o wide"
+kubectl get pods -A -o wide
 ```
 
 Validate the following components:
@@ -204,6 +287,23 @@ ImagePullBackOff or other unhealthy states.
 
 Unexpected container restarts should also be investigated.
 
+### 9.1 Validate Calico Version and DaemonSet Coverage
+
+```bash
+kubectl -n tigera-operator rollout status deployment/tigera-operator --timeout=180s
+kubectl -n calico-system rollout status daemonset/calico-node --timeout=300s
+kubectl -n calico-system get daemonset calico-node csi-node-driver
+kubectl -n kube-system get daemonset kube-proxy
+kubectl -n calico-system get daemonset calico-node -o jsonpath='{.spec.template.spec.containers[?(@.name=="calico-node")].image}'; echo
+kubectl get tigerastatus
+```
+
+The calico-node image should have tag v3.33.1. For the current cluster,
+expected desired and ready DaemonSet counts are three for calico-node,
+csi-node-driver and kube-proxy. Review any unavailable or degraded
+Tigera components. Image tag validation is not full CNI configuration
+or image digest verification.
+
 ## 10. Functional Network Validation
 
 System pod readiness does not guarantee successful
@@ -214,14 +314,17 @@ BusyBox diagnostic pods.
 
 ### 10.1 Create Diagnostic Pods
 
-Create one diagnostic pod on each worker node.
+Create one diagnostic pod on each worker node in the default namespace.
+Check that the test names are unused before creation; do not delete
+existing unrelated workloads. Explicit node assignment bypasses normal
+scheduler placement and is used only for this targeted diagnostic.
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl run dns-test-01 --image=busybox:1.36 --restart=Never --overrides='{\"spec\":{\"nodeName\":\"worker-01\"}}' -- sleep 3600"
+kubectl -n default run dns-test-01 --image=busybox:1.36 --restart=Never --overrides='{"spec":{"nodeName":"worker-01"}}' -- sleep 3600
 ```
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl run dns-test-02 --image=busybox:1.36 --restart=Never --overrides='{\"spec\":{\"nodeName\":\"worker-02\"}}' -- sleep 3600"
+kubectl -n default run dns-test-02 --image=busybox:1.36 --restart=Never --overrides='{"spec":{"nodeName":"worker-02"}}' -- sleep 3600
 ```
 
 Explicit node assignment ensures that the diagnostic pods
@@ -230,13 +333,13 @@ are placed on different worker nodes.
 ### 10.2 Wait for Pod Readiness
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl wait --for=condition=Ready pod/dns-test-01 pod/dns-test-02 --timeout=120s"
+kubectl -n default wait --for=condition=Ready pod/dns-test-01 pod/dns-test-02 --timeout=120s
 ```
 
 Verify pod placement and IP allocation:
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get pods -o wide"
+kubectl -n default get pods -o wide
 ```
 
 Expected result:
@@ -254,11 +357,11 @@ the configured Kubernetes pod network.
 Execute DNS resolution from both diagnostic pods.
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl exec dns-test-01 -- nslookup kubernetes.default.svc.cluster.local"
+kubectl -n default exec dns-test-01 -- nslookup kubernetes.default.svc.cluster.local
 ```
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl exec dns-test-02 -- nslookup kubernetes.default.svc.cluster.local"
+kubectl -n default exec dns-test-02 -- nslookup kubernetes.default.svc.cluster.local
 ```
 
 Expected output:
@@ -287,24 +390,28 @@ of Kubernetes service networking.
 Retrieve the diagnostic pod IP addresses:
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get pods -o wide"
+kubectl -n default get pods -o wide
 ```
 
-Use the currently assigned pod IP addresses in the
-following commands.
+Retrieve current Pod IPs dynamically and verify both are nonempty:
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl exec dns-test-01 -- ping -c 4 -W 2 <DNS_TEST_02_IP>"
+DNS_TEST_01_IP=$(kubectl -n default get pod dns-test-01 -o jsonpath='{.status.podIP}')
+DNS_TEST_02_IP=$(kubectl -n default get pod dns-test-02 -o jsonpath='{.status.podIP}')
+printf '%s\n' "$DNS_TEST_01_IP" "$DNS_TEST_02_IP"
 ```
+
+Only proceed after confirming that both addresses are valid and the
+Pods are on different workers.
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl exec dns-test-02 -- ping -c 4 -W 2 <DNS_TEST_01_IP>"
+kubectl -n default exec dns-test-01 -- ping -c 4 -W 2 "$DNS_TEST_02_IP"
+kubectl -n default exec dns-test-02 -- ping -c 4 -W 2 "$DNS_TEST_01_IP"
 ```
 
-Replace the placeholders before execution.
-
-Pod IP addresses are dynamically allocated and must not
-be assumed to remain unchanged.
+Pod IP addresses are dynamically allocated and must not be assumed
+to remain unchanged. These direct kubectl commands are the updated
+procedure; the historical tests used Ansible-mediated kubectl.
 
 Expected result for both directions:
 
@@ -363,13 +470,13 @@ See:
 ### Inspect an Unhealthy Node
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl describe node worker-01"
+kubectl describe node worker-01
 ```
 
 ### Inspect Kubernetes Events
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get events -A --sort-by=.metadata.creationTimestamp"
+kubectl get events -A --sort-by=.metadata.creationTimestamp
 ```
 
 ### Inspect Kubelet Logs
@@ -387,13 +494,13 @@ ansible all -i inventory.ini -b -m command -a "journalctl -u containerd -n 100 -
 ### Inspect CoreDNS Logs
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl logs -n kube-system -l k8s-app=kube-dns --tail=100"
+kubectl logs -n kube-system -l k8s-app=kube-dns --tail=100
 ```
 
 ### Inspect Calico Status
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get tigerastatus"
+kubectl get tigerastatus
 ```
 
 Collect diagnostic evidence before restarting services,
@@ -407,13 +514,13 @@ has been identified.
 Remove temporary diagnostic pods after completing validation.
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl delete pod dns-test-01 dns-test-02 --ignore-not-found=true"
+kubectl -n default delete pod dns-test-01 dns-test-02 --ignore-not-found=true
 ```
 
 Verify cleanup:
 
 ```bash
-ansible control_plane -i inventory.ini -m command -a "kubectl get pods"
+kubectl -n default get pods
 ```
 
 Temporary diagnostic workloads should not remain in the
@@ -478,11 +585,43 @@ The recorded latency measurements represent a small
 diagnostic sample, not a network performance benchmark
 or service-level objective.
 
+### Master Playbook and Management Access Validation
+
+The subsequent existing-cluster master playbook dry run and actual
+execution produced the following results:
+
+| Node | Dry-run OK | Actual OK | Dry-run changed | Actual changed | Actual failed |
+|---|---:|---:|---:|---:|---:|
+| controlplane | 73 | 76 | 0 | 0 | 0 |
+| worker-01 | 45 | 46 | 0 | 0 | 0 |
+| worker-02 | 45 | 46 | 0 | 0 | 0 |
+| Total | 163 | 168 | 0 | 0 | 0 |
+
+Both runs reported zero unreachable hosts and zero failures. Dry-run
+skips totaled 18; actual execution skips totaled 13. Existing worker
+registration, token generation and control-plane initialization were
+unnecessary. All expected nodes passed readiness validation.
+
+Direct management-node kubectl queries subsequently confirmed 3/3 Ready
+nodes, 23/23 Running and Ready system Pods and zero container restarts.
+The client version was v1.36.7 and the package hold was confirmed.
+The direct management-node `/readyz` response was not present in the
+captured output; the master playbook API readiness check passed.
+
+These results validate the existing-cluster execution path, not a
+fresh end-to-end master-playbook rebuild or additional-worker expansion.
+The historical functional networking results above predate the final
+master playbook run. The updated direct functional test procedure has
+not been independently rerun.
+
 ## 17. Operational Acceptance Checklist
 
 Use this checklist for future cluster validation.
 
 - [ ] Ansible connectivity successful.
+- [ ] Intended kubectl context and TLS configuration verified.
+- [ ] API readiness endpoint returns ok.
+- [ ] Installed package versions, holds and runtime socket verified.
 - [ ] Node hostnames correctly configured.
 - [ ] Hostname resolution configuration correct.
 - [ ] Container runtime active.
@@ -491,6 +630,7 @@ Use this checklist for future cluster validation.
 - [ ] All Kubernetes nodes Ready.
 - [ ] Control-plane components healthy.
 - [ ] Calico agents running on all nodes.
+- [ ] Calico version and DaemonSet coverage verified.
 - [ ] CoreDNS replicas healthy.
 - [ ] Diagnostic pod scheduling successful.
 - [ ] Pod IP allocation successful.
@@ -502,10 +642,11 @@ Use this checklist for future cluster validation.
 
 ## 18. Future Improvements
 
-- Automate cluster health validation using Ansible.
-- Dynamically retrieve diagnostic pod IP addresses.
-- Automatically clean up diagnostic workloads.
-- Integrate health checks into the master provisioning playbook.
+- Extend existing master-playbook node readiness checks with automated system Pod health assertions.
+- Automate functional DNS and cross-node connectivity tests, including cleanup on failure.
+- Validate fresh master-playbook provisioning and worker expansion.
+- Test deliberate connectivity failures and recovery.
+- Introduce least-privilege Kubernetes diagnostic credentials.
 - Introduce Prometheus-based continuous monitoring.
 - Implement alerting for node and system component failures.
 - Define service-level indicators and objectives.
