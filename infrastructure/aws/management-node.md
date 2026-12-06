@@ -15,7 +15,7 @@ node was introduced.
 
 The management node provides a consistent environment for
 infrastructure discovery, SSH verification, Ansible automation,
-Kubernetes administration and future GitOps platform deployment.
+Kubernetes administration, GitOps platform deployment and centralized HTTPS dashboard access.
 
 Infrastructure administration is now centralized through the
 management node using private VPC connectivity.
@@ -39,6 +39,9 @@ flowchart TD
     G[GitHub]
 
     A -->|Restricted Public SSH TCP 22| B
+    A -->|Restricted HTTPS TCP 443| B
+    B -->|Private HTTPS NodePort 30443| D
+    B -->|Private HTTPS NodePort 30443| E
 
     subgraph K8S["Kubernetes Cluster"]
         C[Control Plane]
@@ -62,8 +65,7 @@ The private Kubernetes API network path is permitted by the
 security group configuration.
 
 Direct Kubernetes administration using kubectl from the management
-node is now operational over the private API endpoint. Helm remains
-planned for platform deployment.
+node is now operational over the private API endpoint. Helm and the Argo CD CLI are installed, and Argo CD has been bootstrapped using Helm. The management node also hosts the NGINX HTTPS gateway.
 
 ### Benefits
 
@@ -77,7 +79,7 @@ planned for platform deployment.
 - Simplified infrastructure recovery and administration.
 - Centralized infrastructure discovery and host verification.
 - Reusable automation for infrastructure expansion.
-- Consistent environment for future GitOps administration.
+- Consistent environment for GitOps administration.
 
 ### Workstation Independence
 
@@ -174,6 +176,7 @@ Security group: `sre-management-sg`
 | Direction | Protocol | Port | Source/Destination |
 |---|---|---|---|
 | Inbound | TCP | 22 | Trusted administrator public IP /32 |
+| Inbound | TCP | 443 | Trusted administrator public IP /32 |
 | Outbound | All | All | 0.0.0.0/0 |
 
 The management node serves as the centralized SSH
@@ -200,6 +203,7 @@ Security group: `sre-k8s-cluster-sg`
 |---|---|---|---|
 | TCP | 22 | sre-management-sg | Ansible and SSH administration |
 | TCP | 6443 | sre-management-sg | Kubernetes API administration |
+| TCP | 30443 | sre-management-sg | Argo CD HTTPS NodePort |
 | All | All | sre-k8s-cluster-sg | Internal Kubernetes node communication |
 
 #### Outbound Rules
@@ -260,6 +264,8 @@ internal VPC network.
 | Source | Destination | Traffic | Access |
 |---|---|---|---|
 | Trusted workstation | Management node | TCP 22 | Allowed |
+| Trusted workstation | Management node | TCP 443 | Allowed (intended restriction) |
+| Management node | Worker nodes | TCP 30443 | Allowed |
 | Management node | Kubernetes nodes | TCP 22 | Allowed |
 | Management node | Kubernetes security group | TCP 6443 | Allowed |
 | Kubernetes nodes | Other Kubernetes nodes | Internal traffic | Allowed |
@@ -268,8 +274,7 @@ internal VPC network.
 | Public internet | Kubernetes nodes | Direct SSH | Not permitted |
 | Public internet | Kubernetes API | TCP 6443 | Not permitted |
 
-These access decisions describe the configured network
-security group permissions.
+These access decisions describe the intended network security group permissions. HTTPS gateway and private NodePort connectivity were tested successfully; the final AWS security group rules were not independently audited.
 
 SSH authentication, Kubernetes authentication and
 authorization remain separate security requirements.
@@ -408,7 +413,10 @@ improvement for unattended infrastructure discovery.
 | curl | Downloads and API testing | Installed |
 | unzip | Archive extraction | Installed |
 | OpenSSH Client | Secure infrastructure communication | Available |
-| Helm | Platform component deployment | Planned |
+| Helm | Platform component deployment | Installed and validated |
+| Argo CD CLI | GitOps administration | Installed and password rotation validated |
+| NGINX | Centralized HTTPS reverse proxy | Installed and validated |
+| bash-completion | Interactive shell productivity | Configured |
 | kubectl | Direct Kubernetes administration | Installed and validated |
 
 ### 7.1 Recorded Tool Versions
@@ -426,16 +434,19 @@ node configuration.
 | AWS CLI | Version 2 |
 | kubectl | v1.36.7 |
 | Kustomize (bundled with kubectl) | v5.8.1 |
+| Helm | v4.3.2 |
+| Argo CD CLI | v3.6.4 (linux/amd64) |
+| NGINX | 1.24.0 (Ubuntu) |
 
 Recorded versions describe the observed environment. kubectl is
 installed at an exact APT package version and held; other management
-tool versions are not fully pinned.
+tool versions are not fully pinned, except the explicitly versioned Helm and Argo CD CLI binaries.
 
 ### 7.2 Install Supporting Packages
 
 ```bash
 sudo apt update
-sudo apt install -y ansible git curl unzip jq
+sudo apt install -y ansible git curl unzip jq bash-completion
 ```
 
 AWS CLI v2 is installed separately using the official
@@ -452,6 +463,9 @@ aws --version
 ssh -V
 kubectl version --client
 apt-mark showhold
+helm version
+argocd version --client
+nginx -v
 ```
 
 ### 7.4 Clone the Repository
@@ -566,13 +580,207 @@ kubectl get --raw='/readyz'
 The node and Pod queries succeeded directly from the management node.
 All three nodes were Ready and all 23 system Pods were Running and
 Ready with zero restarts. The expected readiness endpoint response is
-`ok`; its response was not included in the captured management-node
-output. The master playbook separately passed its API readiness check.
+`ok`; the operator subsequently confirmed this response. The master playbook separately passed its API readiness check.
 
-### 7.8 Planned Platform Management Tools
+### 7.8 Install Helm
 
-Helm installation, Argo CD bootstrap, GitOps application management,
-and monitoring and logging platform deployment remain planned.
+Helm v4.3.2 was installed as a standalone binary at `/usr/local/bin/helm`.
+The following reproduces the versioned Linux AMD64 installation with a
+checksum verification step. Confirm the architecture with `uname -m` first.
+
+```bash
+(
+  set -e
+  workdir=$(mktemp -d)
+  trap 'rm -rf "$workdir"' EXIT
+  cd "$workdir"
+  archive=helm-v4.3.2-linux-amd64.tar.gz
+  curl -fsSLO "https://get.helm.sh/$archive"
+  curl -fsSLO "https://get.helm.sh/$archive.sha256sum"
+  sha256sum -c "$archive.sha256sum"
+  tar -xzf "$archive"
+  sudo install -m 755 linux-amd64/helm /usr/local/bin/helm
+)
+helm version
+helm list -A
+```
+
+The version and cluster access were validated. The earlier installation
+used checksum instructions, but the checksum result was not retained in
+the captured evidence. Binary upgrades remain manual.
+
+### 7.9 Configure kubectl Bash Completion and Alias
+
+Run as the `ubuntu` user, not root. These settings are local to the
+management environment and do not change Kubernetes resources.
+
+```bash
+sudo apt install -y bash-completion
+mkdir -p ~/.local/share/bash-completion/completions
+kubectl completion bash > ~/.local/share/bash-completion/completions/kubectl
+source /usr/share/bash-completion/bash_completion
+source ~/.local/share/bash-completion/completions/kubectl
+```
+
+Add the following block once to `~/.bashrc`. The explicit source ensures
+that the alias completion function is loaded before registration, even in
+new SSH sessions. This is a recommended persistent refinement of the
+interactive setup used in the lab.
+
+```bash
+alias k=kubectl
+if [ -r /usr/share/bash-completion/bash_completion ]; then
+    source /usr/share/bash-completion/bash_completion
+fi
+if [ -r "$HOME/.local/share/bash-completion/completions/kubectl" ]; then
+    source "$HOME/.local/share/bash-completion/completions/kubectl"
+    complete -o default -F __start_kubectl k
+fi
+```
+
+```bash
+source ~/.bashrc
+k get nodes
+k get pods -n argocd
+```
+
+Type `k get po` and press Tab to test resource completion. Namespace and
+resource-name completion also work when the API is accessible and the
+user has appropriate permissions. The operator confirmed the interactive
+productivity improvement; a fresh SSH-session test was not captured.
+Regenerate the completion file after upgrading kubectl. Avoid duplicate
+alias and completion declarations when updating an existing `.bashrc`.
+
+### 7.10 Install the Argo CD CLI
+
+The installed CLI matches the deployed server version, v3.6.4.
+The management instance was confirmed as Linux AMD64.
+
+```bash
+curl -fL \
+  https://github.com/argoproj/argo-cd/releases/download/v3.6.4/argocd-linux-amd64 \
+  -o /tmp/argocd-linux-amd64
+sudo install -m 755 /tmp/argocd-linux-amd64 /usr/local/bin/argocd
+rm /tmp/argocd-linux-amd64
+argocd version --client
+```
+
+Observed version: `v3.6.4+79451a9`. The binary was downloaded from the
+official release over HTTPS; independent checksum or signature verification
+was not recorded and should be added to future installations using official
+release verification material. The CLI is useful for operational tasks;
+normal workload deployment remains declarative through Git and Argo CD.
+
+### 7.11 Centralized HTTPS Gateway
+
+NGINX runs on the management node, outside Kubernetes. The gateway
+configuration is tracked in `infrastructure/nginx/argocd.conf`, while
+Argo CD Helm values are tracked in `gitops/bootstrap/argocd/values.yaml`.
+Argo CD chart version 10.20.4 and application version v3.6.4 were deployed
+in a non-HA lab configuration.
+
+```mermaid
+flowchart LR
+    W[Trusted workstation] -->|HTTPS 443| N[Management NGINX]
+    N -->|Verified HTTPS 30443| A[Worker 01 NodePort]
+    N -->|Verified HTTPS 30443| B[Worker 02 NodePort]
+    A --> S[Argo CD server]
+    B --> S
+    S --> K[Kubernetes API]
+```
+
+The HTTPS gateway uses `/argo/` as the application subpath. Root requests
+redirect to `/argo/`; unmatched routes return 404. Planned routes are
+`/prometheus/`, `/grafana/`, `/alertmanager/` and `/kibana/`.
+No additional dashboard routes are currently deployed.
+
+The public-facing self-signed certificate is stored at
+`/etc/nginx/certs/platform.crt`, with its private key at
+`/etc/nginx/certs/platform.key`. NGINX verifies the upstream certificate
+using `/etc/nginx/certs/argocd-backend.crt` and the upstream TLS identity
+`argocd-server.argocd.svc.cluster.local`. Neither private keys nor
+credentials belong in Git. Refresh the upstream trust material if its
+certificate changes.
+
+Validate the active gateway from the management node without depending
+on public-IP connectivity from the instance itself:
+
+```bash
+sudo nginx -t
+systemctl is-active nginx
+read -rp 'Gateway public IPv4: ' GATEWAY_IP
+curl -I --cacert /etc/nginx/certs/platform.crt \
+  --resolve "$GATEWAY_IP:443:127.0.0.1" \
+  "https://$GATEWAY_IP/argo/"
+```
+
+HTTP 200 was observed locally and the browser login page loaded externally.
+Browser certificate trust remains deferred. The checked-in NGINX file uses
+static worker private addresses; this is a deliberate lab trade-off, not
+an automatically discovered or highly available gateway. The current
+configuration was enabled via symlinks into the repository checkout.
+For a hardened deployment, install reviewed configuration as root-owned
+files rather than allowing a user-writable checkout to control root-loaded
+NGINX configuration. The single gateway and single Argo CD server are
+not HA. Future dashboards require their own authentication and access
+controls; path routing alone is not a security boundary.
+
+### 7.12 Argo CD Administrative Access and Password Rotation
+
+The CLI connection to the gateway public IPv4 from the management node
+timed out, despite a successful local HTTPS test. The exact network
+cause was not established. The operator used private worker NodePort
+access instead, mapping the backend certificate hostname to worker-01
+in `/etc/hosts`. This mapping is a lab workaround and must be refreshed
+if the worker is replaced; internal DNS and a stable private endpoint
+are preferable in production.
+
+The initial CLI login reported an unknown certificate authority. Login
+then succeeded after accepting the insecure prompt. This is an observed
+security limitation, not the recommended operating procedure.
+
+For verified CLI access, obtain the trusted backend public certificate
+from the existing verified deployment, confirm its identity, and configure
+local trust if necessary:
+
+```bash
+sudo cp /etc/nginx/certs/argocd-backend.crt \
+  /usr/local/share/ca-certificates/argocd-backend.crt
+sudo update-ca-certificates
+argocd login argocd-server.argocd.svc.cluster.local:30443 \
+  --username admin --grpc-web --grpc-web-root-path /argo \
+  --server-crt /etc/nginx/certs/argocd-backend.crt --insecure=false
+```
+
+The trust-store configuration is a proposed remediation; successful
+warning-free CLI authentication was not confirmed. If any verification
+warning appears, decline the insecure prompt and investigate certificate
+identity, validity, trust and CLI configuration before entering credentials.
+
+Password rotation was successfully performed using the interactive command:
+
+```bash
+argocd account update-password
+```
+
+Enter credentials only at the interactive prompts. Argo CD stores a bcrypt
+password hash in `argocd-secret`; the CLI stores an authentication token
+in its local configuration. Neither the password nor its hash should be
+committed to Git. Protect local CLI configuration and Kubernetes Secrets.
+The earlier successful rotation does not by itself establish that TLS
+verification was enabled for that session.
+
+After verifying a new login with the rotated password over trusted TLS,
+remove the initial administrator password Secret if it still exists:
+
+```bash
+kubectl delete secret argocd-initial-admin-secret -n argocd --ignore-not-found
+kubectl get deployments,statefulsets,pods -n argocd
+```
+
+New-password login, warning-free CLI TLS verification and initial Secret
+removal remain unconfirmed in the captured evidence. SSO, scoped RBAC and
+retirement of the built-in administrator account are future improvements.
 
 ## 8. Automated Infrastructure Discovery
 
@@ -979,6 +1187,21 @@ observed existing-cluster idempotency, not proof of fresh provisioning,
 worker expansion or automatic recovery. System Pod status was displayed
 by the playbook and reviewed separately.
 
+### 11.6 GitOps and Gateway Validation
+
+The NGINX demo was deployed by registering an Argo CD Application, with
+workload manifests retrieved from GitHub. Automated synchronization,
+health checks, Git-driven scaling from two to three replicas, Service
+pruning and Service recovery through Git revert were observed. The
+operator also reported two replicas after a manual scale-to-four test;
+the intermediate drift event was not captured in the supplied output.
+The demo Application and namespace were subsequently deleted and Git
+manifests removed. The management NGINX gateway remains operational.
+
+Git polling was configured for 120 seconds plus up to 60 seconds of
+jitter. No GitHub webhook or manual synchronization was needed for the
+observed Git-driven workload updates.
+
 ## 12. Operational Incident Experience
 
 ### 12.1 Workstation Public IP Change
@@ -1069,8 +1292,14 @@ Detailed incident analysis is available in:
 | Direct Management-Node kubectl Access | Implemented and validated |
 | Management-node kubectl package hold | Validated |
 | Fresh end-to-end master provisioning | Not yet tested |
-| Helm Installation | Planned |
-| Argo CD Deployment | Planned |
+| Helm Installation | Installed and validated |
+| kubectl Bash completion and alias | Configured; fresh-session validation pending |
+| Argo CD CLI | Installed and validated |
+| HTTPS gateway and Argo CD subpath | Validated |
+| GitOps lifecycle demonstration | Completed; demo removed |
+| Argo CD administrator password rotation | Completed |
+| Verified CLI TLS and initial admin Secret removal | Pending confirmation |
+| Argo CD Deployment | Implemented |
 | Prometheus Monitoring Stack | Planned |
 | Centralized Logging Stack | Planned |
 | Dedicated Management SSH Credentials | Planned |
@@ -1097,7 +1326,11 @@ Current limitations include:
 - The management node is a single point of failure
   for centralized administrative access.
 - Management node provisioning remains manual.
-- Management tool versions other than kubectl are not fully pinned.
+- Remaining APT-installed management tools are not fully pinned; kubectl, Helm and Argo CD CLI have explicit versions.
+- NGINX is a single gateway with static upstream IP addresses and self-signed frontend TLS.
+- Browser trust and warning-free CLI authentication remain unconfirmed.
+- Initial administrator Secret cleanup remains unconfirmed.
+- Gateway configuration should be installed as root-owned files for production use.
 - The complete management node recovery workflow
   has not been independently tested.
 - Automated security group configuration drift detection
@@ -1112,9 +1345,9 @@ Current limitations include:
 The management node is an administrative dependency,
 not a Kubernetes workload execution dependency.
 
-Its failure would interrupt centralized administration
-but would not inherently stop an otherwise healthy
-Kubernetes cluster from running existing workloads.
+Its failure would interrupt centralized administration and external dashboard access,
+but would not inherently stop an otherwise healthy Kubernetes cluster from running
+existing workloads or Argo CD from reconciling Git over its own network access.
 
 ## 15. Future Improvements
 
@@ -1148,9 +1381,10 @@ Kubernetes cluster from running existing workloads.
 
 ### Platform Administration
 
-- Install Helm.
-- Bootstrap Argo CD using Helm.
-- Implement GitOps-based platform deployment.
+- Automate verified installation and upgrades of Helm and Argo CD CLI.
+- Validate trusted CLI authentication and initial administrator Secret cleanup.
+- Replace static gateway mappings with stable private endpoints and managed TLS.
+- Extend the validated GitOps workflow to the remaining platform components.
 - Deploy Prometheus, Grafana and Alertmanager.
 - Configure centralized alerting.
 - Deploy centralized logging components.
