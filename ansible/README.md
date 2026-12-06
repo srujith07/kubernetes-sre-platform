@@ -9,6 +9,9 @@ The rebuilt cluster is operational and has passed node readiness,
 system component health, DNS and bidirectional cross-node Pod
 communication checks. The revised worker registration playbook
 has also passed an existing-cluster idempotency test.
+The complete master provisioning playbook subsequently passed a dry
+run and actual execution with zero changes and zero failures. Direct
+kubectl access from the management node is operational.
 
 The automation focuses on:
 
@@ -30,7 +33,9 @@ flowchart TD
     B -->|AWS API| C[EC2 Instance Discovery]
     C --> D[SSH Fingerprint Verification]
     D --> E[Dynamic Ansible Inventory]
-    E --> F[Ansible Playbooks]
+    E --> F[Master site.yml and modular playbooks]
+    V[group_vars/all.yml] --> F
+    B -->|Private Kubernetes API| G
     F --> G[controlplane]
     F --> H[worker-01]
     F --> I[worker-02]
@@ -57,9 +62,9 @@ public IP addresses. The Kubernetes security group permits private
 SSH and API access from the management security group and internal
 cluster traffic through a self-referencing rule.
 
-Direct kubectl and Helm access from the management node is planned.
-Currently, kubectl commands are executed on the control plane through
-Ansible.
+Direct kubectl access from the management node is validated. Helm
+installation remains planned. Ansible can also execute kubectl on
+the control plane when required by provisioning playbooks.
 
 ## 3. Management Node Prerequisites
 
@@ -113,6 +118,9 @@ aws sso login --profile sre --use-device-code
 ```text
 ansible/
 ├── README.md
+├── group_vars/
+│   └── all.yml
+├── site.yml
 ├── scripts/
 │   └── verify-host-keys.sh
 └── playbooks/
@@ -219,8 +227,33 @@ and remote Python module execution.
 
 ## 8. Kubernetes Provisioning Workflow
 
-Execute the following playbooks in sequence from the
-ansible directory.
+The master playbook now orchestrates the eight modular provisioning
+playbooks in dependency order. From the ansible directory, after
+preparing AWS infrastructure and authenticating with SSO, execute:
+
+```bash
+./scripts/verify-host-keys.sh && ansible-playbook -i inventory.ini site.yml
+```
+
+The conditional shell operator prevents execution with a stale inventory
+if discovery fails. The master validates inventory topology and SSH
+connectivity, imports the playbooks using import_playbook, and checks
+readiness of every expected node before displaying node and Pod status.
+
+Inspect the workflow before execution:
+
+```bash
+ansible-playbook -i inventory.ini site.yml --syntax-check
+ansible-playbook -i inventory.ini site.yml --list-tasks
+ansible-playbook -i inventory.ini site.yml --check
+```
+
+Check mode is validated on the existing cluster only. On fresh hosts,
+later checks depend on resources that check mode does not create.
+The workflow does not provide automatic rollback.
+
+The individual stages below remain available for targeted provisioning
+and troubleshooting.
 
 ### Step 1: Configure Node Hostnames
 
@@ -266,6 +299,8 @@ Responsibilities:
 - Configure persistent swap settings.
 - Load required kernel modules.
 - Configure kernel networking parameters.
+- Verify active swap is disabled after actual execution.
+- Abort subsequent provisioning on critical task failures.
 
 ### Step 3: Install Container Runtime
 
@@ -275,10 +310,18 @@ ansible-playbook -i inventory.ini playbooks/containerd.yml
 
 Responsibilities:
 
-- Install containerd.
+- Install the exact centrally configured containerd package version.
+- Reject existing package version mismatches before installation.
+- Hold the package against routine upgrades.
 - Generate container runtime configuration.
 - Enable systemd cgroups.
 - Restart containerd when configuration changes.
+- Flush notified handlers before validating the installed version,
+  active service and CRI socket.
+
+Socket existence does not independently establish CRI API health.
+Runtime configuration changes may trigger a restart; the playbook
+is not a rolling maintenance procedure.
 
 Validate:
 
@@ -295,7 +338,9 @@ ansible-playbook -i inventory.ini playbooks/kubernetes.yml
 Responsibilities:
 
 - Configure the Kubernetes package repository.
-- Install kubeadm, kubelet and kubectl.
+- Install exact versions of kubeadm, kubelet and kubectl from shared variables.
+- Assert installed versions before and after installation.
+- Reject mismatches instead of automatically upgrading or downgrading.
 - Hold Kubernetes packages to prevent unintended upgrades.
 
 Validate:
@@ -319,7 +364,11 @@ Responsibilities:
 - Protect sensitive initialization output.
 
 The playbook uses a file existence condition to prevent
-unnecessary repeated initialization.
+unnecessary repeated initialization. It consumes centralized version,
+CIDR, API port and CRI socket settings, and uses the inventory private
+IP as the API advertise address. TCP connectivity and authenticated
+/readyz checks validate API availability. Existing cluster settings
+are not migrated automatically when variables change.
 
 ### Step 6: Configure Kubeconfig
 
@@ -331,6 +380,9 @@ Responsibilities:
 
 - Configure kubectl access on the control-plane node.
 - Apply restricted permissions to administrator credentials.
+- Assert the administrator configuration exists before copying.
+- Suppress sensitive copy output and diffs.
+- Validate authenticated API readiness as the ubuntu user.
 
 Validate:
 
@@ -352,6 +404,15 @@ Responsibilities:
 - Install the Calico operator.
 - Apply the Calico networking configuration.
 - Configure Kubernetes pod networking.
+- Detect existing or partially installed Calico using key resources.
+- Skip manifest application on an existing installation.
+- Verify the deployed Calico node image version, operator rollout and
+  scheduled DaemonSet readiness.
+
+Partial installations and version mismatches require investigation;
+this is not an automated CNI upgrade procedure. The upstream custom
+resources manifest is still used; its settings are not automatically
+reconciled with changes to the centralized Pod CIDR.
 
 AWS source/destination checks must be disabled on all
 Kubernetes EC2 instances for the selected Calico
@@ -403,7 +464,9 @@ flowchart TD
 ```
 
 The temporary workers_pending_join group exists only during playbook
-execution and does not modify inventory.ini.
+execution and does not modify inventory.ini. API connectivity and
+existing-worker readiness checks also execute in check mode; token
+generation and joining are explicitly prevented in check mode.
 
 On 2026-12-05, the revised playbook was executed against the existing
 healthy cluster.
@@ -426,7 +489,41 @@ The presence of kubelet.conf is a local initialization indicator,
 not proof of valid cluster membership. The readiness check helps
 identify discrepancies; stale credential recovery remains manual.
 
+### Master Orchestration Validation
+
+Validation date: 2026-12-05
+
+| Node | Dry-run OK | Actual OK | Actual changed | Actual failed | Actual skipped |
+|---|---:|---:|---:|---:|---:|
+| controlplane | 73 | 76 | 0 | 0 | 7 |
+| worker-01 | 45 | 46 | 0 | 0 | 3 |
+| worker-02 | 45 | 46 | 0 | 0 | 3 |
+| Total | 163 | 168 | 0 | 0 | 13 |
+
+Both runs reported zero unreachable hosts and zero changes. The
+actual run validates existing-cluster idempotency under the tested
+configuration. APT cache refreshes can legitimately report changes
+on subsequent executions. Fresh end-to-end provisioning, expansion
+and failure paths remain untested. Pod status is displayed, not
+asserted by the final play; functional networking tests remain separate.
+
 ## 9. Cluster Health Validation
+
+Direct kubectl access is now available from the management node
+using a securely transferred administrator kubeconfig. Installation
+and credential handling are documented in the management node guide.
+
+```bash
+kubectl get nodes -o wide
+kubectl get pods -A
+kubectl get --raw='/readyz'
+```
+
+The direct node and Pod queries succeeded with all three nodes Ready
+and all 23 system Pods Running and Ready. The direct /readyz response
+was not captured in the pasted output; API readiness was validated
+by the control-plane playbook. The remote Ansible alternatives below
+remain useful during initial provisioning and recovery.
 
 ### Verify Node Readiness
 
@@ -540,18 +637,47 @@ performance benchmark or service-level objective.
 | Ubuntu | 24.04 LTS |
 | Ansible Core | 2.16.3 |
 | Kubernetes | v1.36.7 |
-| Containerd | 2.2.1 (previously validated) |
+| Containerd | 2.2.1 |
 | Calico | v3.33.1 |
 | jq | 1.7 |
 | Git | 2.43.0 |
 
-Kubeadm initialization and Calico manifests use specified
-versions.
+### Centralized Configuration
 
-Package version holds prevent unintended Kubernetes upgrades.
+`group_vars/all.yml` is loaded automatically for hosts in the generated
+inventory. The following values reflect the validated configuration.
 
-Exact package version pinning during installation remains
-a future reproducibility improvement.
+| Variable | Value |
+|---|---|
+| kubernetes_version | v1.36.7 |
+| kubernetes_repository_version | v1.36 |
+| kubernetes_package_version | 1.36.7-1.1 |
+| containerd_version | 2.2.1 |
+| containerd_package_version | 2.2.1-0ubuntu1~24.04.4 |
+| containerd_cri_socket | unix:///run/containerd/containerd.sock |
+| calico_version | v3.33.1 |
+| kubernetes_pod_cidr | 192.168.0.0/16 |
+| kubernetes_service_cidr | 10.96.0.0/12 |
+| kubernetes_api_port | 6443 |
+| kubernetes_bootstrap_token_ttl | 15m |
+| kubernetes_api_connect_timeout | 5 |
+| kubernetes_api_wait_timeout | 15 |
+| kubernetes_node_ready_timeout | 180 |
+
+The Calico manifest URL is derived from calico_version. The runtime
+package version controls installation; containerd_version records the
+corresponding upstream release.
+
+Kubernetes and containerd packages are installed at exact versions and
+held against routine upgrades. All three nodes reported identical
+Debian package versions. Existing mismatches cause provisioning to fail
+rather than silently upgrade or downgrade components.
+
+Package holds require an explicit security patch and upgrade process.
+Pinned versions may disappear from upstream repositories; package
+mirroring or snapshots remain future reproducibility improvements.
+Changing variables alone is not a supported cluster upgrade procedure.
+Ansible and collection versions are not fully pinned.
 
 ## 11. Kubernetes Network Configuration
 
@@ -584,6 +710,12 @@ network addressing conflicts.
 - Conditional bootstrap token generation.
 - Registration error handling using block and rescue.
 - Inventory-driven readiness validation using loops.
+- Shared configuration through group_vars/all.yml.
+- Exact package selection, holds and pre/post-installation assertions.
+- Critical failure handling using any_errors_fatal.
+- Handler flushing before runtime validation.
+- API readiness retries and read-only checks in check mode.
+- Static playbook imports for dependency-ordered orchestration.
 
 ## 13. Infrastructure Rebuild
 
@@ -651,10 +783,10 @@ ansible-playbook -i inventory.ini playbooks/containerd.yml --limit worker-03
 ansible-playbook -i inventory.ini playbooks/kubernetes.yml --limit worker-03
 ```
 
-Before joining, verify that the installed Kubernetes version is
-compatible with the existing control plane. Exact package version
-pinning is not yet implemented; a later repository update could
-otherwise install a different patch version.
+Before joining, verify that installed versions match the existing
+cluster. Exact Kubernetes and containerd package versions are now
+centrally enforced. If a pinned version is unavailable, investigate
+repository availability rather than substituting another version.
 
 7. Run worker registration without limiting the playbook to the new
    worker, because it also needs the control-plane host for token
@@ -700,8 +832,14 @@ as part of ordinary worker expansion.
 - [x] Validate revised worker playbook on existing cluster
 - [ ] Test revised playbook with a fresh worker
 - [ ] Test deliberate worker API connectivity failure
-- [ ] Create master provisioning playbook
-- [ ] Configure kubectl on management node
+- [x] Centralize component versions and provisioning parameters
+- [x] Pin Kubernetes and containerd package versions and apply holds
+- [x] Add control-plane and Calico safety checks
+- [x] Create master provisioning playbook
+- [x] Validate master dry run and actual existing-cluster execution
+- [x] Configure kubectl on management node
+- [x] Validate direct private API access
+- [ ] Test fresh end-to-end master provisioning
 - [ ] Install Helm on management node
 
 ## 15. Current Limitations and Future Improvements
@@ -709,8 +847,11 @@ as part of ordinary worker expansion.
 - Interactive AWS SSO authentication requires renewal.
 - Existing SSH key material is reused.
 - Ansible and supporting package versions are not fully pinned.
-- Playbooks are currently executed individually.
-- Fully automated end-to-end provisioning is not yet implemented.
+- AWS infrastructure provisioning remains manual.
+- Fresh end-to-end execution of the master playbook is untested.
+- No automatic rollback or rolling maintenance orchestration.
+- Upstream availability of pinned packages is not guaranteed.
+- Full fresh-cluster check mode is not supported by all dependent tasks.
 - Kubernetes administrator access requires further RBAC refinement.
 - Management node failure requires manual recovery.
 - Worker initialization detection relies on local kubelet configuration.
@@ -721,9 +862,9 @@ as part of ordinary worker expansion.
 
 Planned improvements include:
 
-- Master orchestration playbook.
+- Fresh-cluster orchestration testing.
 - Ansible collection requirements file.
-- Centralized version variables.
+- Controlled upgrade procedures and package retention strategy.
 - Dedicated management-to-cluster SSH credentials.
 - Automated post-deployment health validation.
 - Terraform-based AWS infrastructure provisioning.
@@ -733,10 +874,8 @@ Planned improvements include:
 
 ## 16. Next Milestones
 
-- Align the main project README with the validated cluster state.
-- Create a master provisioning playbook and validate orchestration.
-- Centralize component versions and improve installation reproducibility.
-- Configure Helm and kubectl on the management node.
+- Complete documentation alignment for the infrastructure milestone.
+- Install Helm on the management node.
 - Deploy Argo CD.
 - Implement GitOps application delivery.
 - Deploy Prometheus, Grafana and Alertmanager.
