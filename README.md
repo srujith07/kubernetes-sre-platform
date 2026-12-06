@@ -14,7 +14,7 @@ operation and troubleshooting of Kubernetes infrastructure.
 The platform is designed with an emphasis on security,
 reproducibility, maintainability and operational reliability.
 
-**Current status (2026-12-05):** Three-node Kubernetes cluster rebuilt and validated. All nodes are Ready, internal DNS and cross-node Pod connectivity passed, and the worker registration playbook passed an existing-cluster idempotency test. GitOps and observability are planned next.
+**Current status (2026-12-06):** Three-node Kubernetes cluster operational. Centralized component versions, exact package pinning and master Ansible orchestration are implemented. The full master playbook passed check mode and an actual existing-cluster execution with zero changes, failures or unreachable hosts. Direct kubectl access from the management node is validated. Helm and Argo CD are next.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ flowchart TD
 
     subgraph AWS["AWS Infrastructure"]
         subgraph VPC["Custom VPC"]
-            MGMT["Management Node<br/>Ansible · AWS CLI · Git"]
+            MGMT["Management Node<br/>Ansible · AWS CLI · Git · kubectl"]
 
             subgraph K8S["Kubernetes Cluster"]
                 CP[controlplane]
@@ -38,7 +38,7 @@ flowchart TD
             MGMT -->|Private SSH| CP
             MGMT -->|Private SSH| W1
             MGMT -->|Private SSH| W2
-            MGMT -->|Permitted Private API Path| CP
+            MGMT -->|Private Kubernetes API TCP 6443| CP
         end
     end
 
@@ -53,9 +53,9 @@ Kubernetes nodes are managed through private VPC connectivity
 without exposing the Kubernetes API directly to the internet.
 Direct public SSH to cluster nodes has been removed. The
 management security group is the sole configured external
-administrative SSH entry point. Direct kubectl and Helm
-access from the management node is still planned; kubectl
-currently runs on the control plane through Ansible.
+administrative SSH entry point. Direct kubectl access from the management node is now operational
+using the private API endpoint and restricted administrator kubeconfig.
+Helm installation remains planned.
 
 ## Infrastructure Overview
 
@@ -86,6 +86,7 @@ currently runs on the control plane through Ansible.
 | containerd | Container runtime | Implemented |
 | Calico | Kubernetes networking | Implemented and validated |
 | Git and GitHub | Version control | Implemented |
+| kubectl | Direct Kubernetes administration | Installed and validated |
 | Helm | Kubernetes package management | Planned |
 | Argo CD | GitOps and continuous delivery | Planned |
 | Prometheus | Metrics collection and monitoring | Planned |
@@ -105,7 +106,7 @@ using AWS CLI, Bash, jq and Ansible.
 
 ```mermaid
 flowchart TD
-    A[Provision EC2 Instances] --> B[Discover Instances Using AWS Tags]
+    A[Manually Provision EC2 Instances] --> B[Discover Instances Using AWS Tags]
     B --> C[Validate Network Prerequisites]
     C --> D[Verify SSH Host Fingerprints]
     D --> E[Generate Ansible Inventory]
@@ -120,11 +121,40 @@ flowchart TD
     P --> Q[Identify Uninitialized Workers]
     Q --> M[Conditionally Generate Token and Join Workers]
     M --> R[Validate Worker Readiness]
-    R --> N[Validate Cluster Health and DNS]
+    R --> N[Validate Expected Node Readiness and Display Pod Status]
+    N --> O[Separate Functional DNS and Network Checks]
 ```
 
-Individual provisioning stages are implemented through
-modular Ansible playbooks.
+Individual provisioning stages remain modular and are now imported
+in dependency order by `ansible/site.yml`. The master playbook validates
+inventory topology and connectivity before configuration and waits for
+every expected node to become Ready at the end. System Pod status is
+displayed for review; functional network checks remain separate.
+
+### Execute the provisioning workflow
+
+From the management node, after preparing AWS resources, SSH credentials
+and an authenticated AWS SSO session:
+
+```bash
+cd ~/project/kubernetes-sre-platform/ansible
+./scripts/verify-host-keys.sh && ansible-playbook -i inventory.ini site.yml
+```
+
+The conditional execution prevents provisioning against stale inventory
+if discovery fails. The complete revised workflow has been validated
+against the existing cluster; fresh end-to-end execution remains untested.
+
+For an existing cluster, review the syntax and predicted changes first:
+
+```bash
+ansible-playbook -i inventory.ini site.yml --syntax-check
+ansible-playbook -i inventory.ini site.yml --check
+```
+
+Check mode is not a full simulation of a fresh deployment. Do not limit
+the master playbook to a single worker because cross-host tasks depend
+on the control plane.
 
 AWS infrastructure is currently provisioned manually,
 while node discovery and system configuration are automated.
@@ -147,6 +177,12 @@ while node discovery and system configuration are automated.
 - Readiness checks for every expected worker.
 - Sensitive output protection.
 - Reusable provisioning playbooks.
+- Centralized versions and network parameters in `ansible/group_vars/all.yml`.
+- Exact Kubernetes and containerd package versions, package holds and version mismatch assertions.
+- Control-plane API readiness and containerd service/socket checks.
+- Calico installation-state, node image version and DaemonSet readiness checks.
+- Fail-fast handling for critical tasks and master playbook orchestration.
+- Existing-cluster check-mode and actual execution validation.
 
 Individual instance IDs, hostnames and IP addresses are
 not hardcoded in the provisioning automation.
@@ -170,6 +206,24 @@ connectivity failure tests remain pending. Local kubelet.conf
 existence is an initialization indicator, not proof of valid
 cluster membership; the readiness check helps detect discrepancies.
 
+### Centralized Component Versions
+
+| Component | Configured version |
+|---|---|
+| Kubernetes | v1.36.7 |
+| kubeadm, kubelet and kubectl packages | 1.36.7-1.1 |
+| containerd | 2.2.1 |
+| containerd package | 2.2.1-0ubuntu1~24.04.4 |
+| Calico | v3.33.1 |
+
+Kubernetes and containerd packages are installed at exact versions and
+held. Existing version mismatches cause provisioning to fail rather
+than silently upgrade or downgrade components. Calico uses versioned
+manifests for fresh installation and validates the existing node image
+version and readiness. It does not reconcile all existing CNI settings.
+Package repository retention and supporting dependency versions remain
+limitations; upgrades require a controlled procedure.
+
 See [Ansible Automation](ansible/README.md) for the full procedure.
 
 ## Security Practices
@@ -187,7 +241,9 @@ The platform incorporates the following security practices:
 - Restricted private key permissions.
 - Temporary AWS SSO credentials.
 - Least-privilege AWS discovery permissions.
-- Restricted Kubernetes administrator credential permissions.
+- Restricted Kubernetes administrator credential permissions (`0700` directory, `0600` file as configured).
+- Secure administrator kubeconfig transfer using Ansible fetch over verified SSH.
+- Private Kubernetes API access with normal TLS verification (no bypass configured).
 - Sensitive files excluded from version control.
 - Separation of management and workload infrastructure.
 
@@ -228,13 +284,17 @@ infrastructure discovery workflow.
 - [x] Implement worker API connectivity prechecks
 - [x] Implement conditional bootstrap token generation
 - [x] Validate existing-cluster worker playbook idempotency
-- [ ] Centralize component versions and enforce package version pinning
-- [ ] Implement master orchestration playbook
+- [x] Centralize component versions and enforce package version pinning
+- [x] Implement master orchestration playbook
+- [x] Validate master playbook syntax, check mode and existing-cluster execution
+- [x] Install and hold matching kubectl version on management node
+- [x] Configure management-node kubeconfig and validate direct API access
+- [ ] Test fresh master-playbook deployment
 - [ ] Test fresh worker expansion and deliberate connectivity failure
 
 ### Phase 3: GitOps
 
-- [ ] Configure Helm and kubectl on management node
+- [ ] Install Helm on management node
 - [ ] Deploy Argo CD
 - [ ] Configure GitOps application delivery
 - [ ] Implement application synchronization
@@ -285,8 +345,52 @@ Observed on 2026-12-05 following the cluster rebuild:
 | Existing-cluster worker playbook | 0 changes, 0 failures, 0 unreachable |
 
 Recorded component versions: Kubernetes v1.36.7, Calico v3.33.1,
-containerd 2.2.1 (previously validated), Ansible Core 2.16.3.
-These are observed versions, not a fully enforced package lock.
+containerd 2.2.1, Ansible Core 2.16.3. Kubernetes and containerd
+package versions are now explicitly enforced by the provisioning
+playbooks; not all supporting dependencies are pinned.
+
+### Master Playbook Validation
+
+The revised `site.yml` passed syntax validation, check mode and an
+actual execution against the existing healthy cluster.
+
+| Node | Check-mode OK | Actual OK | Actual changed | Actual failed |
+|---|---:|---:|---:|---:|
+| controlplane | 73 | 76 | 0 | 0 |
+| worker-01 | 45 | 46 | 0 | 0 |
+| worker-02 | 45 | 46 | 0 | 0 |
+| **Total** | **163** | **168** | **0** | **0** |
+
+Both runs reported zero unreachable hosts and zero changes. Existing
+control-plane initialization and worker registration were skipped.
+The existing-cluster execution path demonstrated idempotent behavior.
+These are successful host-task results, not distinct task counts.
+Fresh deployment, worker expansion and deliberate failure scenarios
+remain untested with the revised orchestration. Fail-fast handling
+does not provide automatic rollback.
+
+### Direct Kubernetes Administration
+
+The management node has kubectl v1.36.7 installed and held at the
+matching Kubernetes package version. Administrator kubeconfig is
+retrieved over verified SSH and stored outside the repository in
+`~/.kube/config`. The credential has broad cluster privileges;
+least-privilege RBAC remains a future improvement.
+
+```bash
+kubectl get nodes -o wide
+kubectl get pods -A
+kubectl get --raw='/readyz'
+```
+
+Direct node and Pod queries successfully returned three Ready nodes
+and 23 Running and Ready system Pods with zero restarts. The master
+playbook validated API readiness on the control plane. The direct
+management-node `/readyz` response was not captured in the shared
+output, so that individual check remains to be confirmed.
+
+See [Management Node](infrastructure/aws/management-node.md) for the
+installation and secure kubeconfig transfer procedure.
 
 See the [Cluster Health Check Runbook](runbooks/cluster-health-check.md)
 for commands and detailed validation results. These checks are a
@@ -382,6 +486,9 @@ kubernetes-sre-platform/
 │       └── management-node.md
 ├── ansible/
 │   ├── README.md
+│   ├── site.yml
+│   ├── group_vars/
+│   │   └── all.yml
 │   ├── scripts/
 │   │   └── verify-host-keys.sh
 │   └── playbooks/
@@ -437,11 +544,14 @@ Current limitations include:
 - Unrestricted outbound security group traffic.
 - Shared Kubernetes security group with broad internal traffic permissions.
 - Public IPv4 addresses and restricted management-node public SSH.
-- Package versions not fully pinned.
+- Kubernetes and containerd packages are pinned; supporting tools and dependencies are not fully pinned.
+- Administrator kubeconfig has broad privileges.
+- Fresh master-playbook deployment has not yet been validated.
+- Package availability depends on upstream repository retention.
 - Worker expansion and deliberate failure paths not yet tested.
 - Observability and GitOps components not yet deployed.
 - Manual AWS infrastructure provisioning.
-- Individual execution of provisioning playbooks.
+- Automated readiness validation is implemented; functional network checks and full recovery remain manual.
 
 Future architectural improvements include:
 
@@ -452,8 +562,8 @@ Future architectural improvements include:
 - Dedicated management-to-cluster credentials.
 - Centralized access auditing.
 - Least-privilege Kubernetes RBAC.
-- Centralized component version management and exact package pinning.
-- Fully automated provisioning and validation.
+- Extend version pinning to supporting tools, collections and future Helm charts.
+- Validate fresh master-playbook provisioning and automate functional health checks.
 - Granular security groups and Kubernetes NetworkPolicies.
 - Automated infrastructure drift detection.
 - Disaster recovery and backup strategies.
@@ -481,15 +591,17 @@ experience rather than simply installing tools.
 
 Actively under development.
 
-AWS infrastructure, centralized management automation and
-Kubernetes provisioning are implemented. The rebuilt three-node
-cluster passed functional health and network validation. Preventive
-worker connectivity checks and existing-cluster idempotency
-are validated.
+AWS infrastructure, centralized management automation and Kubernetes
+provisioning are implemented. The rebuilt three-node cluster passed
+functional network validation. Centralized version management, master
+playbook orchestration and existing-cluster idempotency are validated.
+Direct management-node kubectl access is operational.
 
-Next: centralize component versions, implement the master
-provisioning playbook, configure kubectl and Helm on the management
-node, and bootstrap Argo CD.
+Next: install Helm on the management node, bootstrap Argo CD using a
+versioned Helm chart, and implement GitOps delivery for subsequent
+platform components. Monitoring, alerting, centralized logging and
+incident simulations follow. Resource requirements will be evaluated
+against the available worker capacity before deployment.
 
-GitOps, observability, centralized logging and incident
-response implementations are upcoming milestones.
+Fresh infrastructure orchestration, worker expansion and controlled
+failure testing remain open validation milestones.
