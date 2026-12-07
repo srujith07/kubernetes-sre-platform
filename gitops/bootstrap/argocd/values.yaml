@@ -14,7 +14,7 @@
 
 configs:
   cm:
-    url: "https://34.250.125.81/argo"
+    url: "https://3.255.125.253/argo"
 
     timeout.reconciliation: "30s"
     timeout.reconciliation.jitter: "10s"
