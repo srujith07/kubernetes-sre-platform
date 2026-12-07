@@ -15,7 +15,8 @@ prometheus:
   enabled: true
 
   service:
-    type: ClusterIP
+    type: NodePort
+    nodePort: 30090
 
   prometheusSpec:
     replicas: 1
@@ -49,7 +50,8 @@ grafana:
   replicas: 1
 
   service:
-    type: ClusterIP
+    type: NodePort
+    nodePort: 30300
 
   serviceMonitor:
     enabled: true
@@ -81,7 +83,8 @@ alertmanager:
   enabled: true
 
   service:
-    type: ClusterIP
+    type: NodePort
+    nodePort: 30093
 
   alertmanagerSpec:
     replicas: 1
