@@ -10,11 +10,14 @@
 # - HTTPS path-based routing
 # - TLS enabled
 # - Explicit resource allocation
-# - No direct public NodePort access
+# - Accelerated Git reconciliation
 
 configs:
   cm:
     url: "https://34.250.125.81/argo"
+
+    timeout.reconciliation: "30s"
+    timeout.reconciliation.jitter: "10s"
 
   params:
     server.insecure: false
@@ -23,6 +26,7 @@ configs:
 
 controller:
   replicas: 1
+
   resources:
     requests:
       cpu: 250m
@@ -52,6 +56,7 @@ server:
 
 repoServer:
   replicas: 1
+
   resources:
     requests:
       cpu: 100m
@@ -62,6 +67,7 @@ repoServer:
 
 applicationSet:
   replicas: 1
+
   resources:
     requests:
       cpu: 50m
@@ -72,6 +78,7 @@ applicationSet:
 
 redis:
   enabled: true
+
   resources:
     requests:
       cpu: 50m
