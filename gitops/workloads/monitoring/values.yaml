@@ -1,0 +1,138 @@
+---
+# Kubernetes monitoring stack
+# Helm chart: kube-prometheus-stack
+# Chart version: 94.5.0
+# Deployment: Argo CD
+# Profile: Resource-conscious, non-HA lab
+
+crds:
+  enabled: true
+
+defaultRules:
+  create: true
+
+prometheus:
+  enabled: true
+
+  service:
+    type: ClusterIP
+
+  prometheusSpec:
+    replicas: 1
+
+    retention: 24h
+    retentionSize: 2GB
+
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+
+    externalUrl: "https://34.250.125.81/prometheus/"
+    routePrefix: /prometheus
+
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+
+    storageSpec: {}
+
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+
+grafana:
+  enabled: true
+
+  replicas: 1
+
+  service:
+    type: ClusterIP
+
+  persistence:
+    enabled: false
+
+  grafana.ini:
+    server:
+      root_url: "https://34.250.125.81/grafana/"
+      serve_from_sub_path: true
+
+    auth.anonymous:
+      enabled: false
+
+    users:
+      allow_sign_up: false
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+alertmanager:
+  enabled: true
+
+  service:
+    type: ClusterIP
+
+  alertmanagerSpec:
+    replicas: 1
+
+    externalUrl: "https://34.250.125.81/alertmanager/"
+    routePrefix: /alertmanager
+
+    retention: 24h
+
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+
+    storage: {}
+
+prometheusOperator:
+  enabled: true
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+kubeStateMetrics:
+  enabled: true
+
+kube-state-metrics:
+  replicas: 1
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+nodeExporter:
+  enabled: true
+
+prometheus-node-exporter:
+  resources:
+    requests:
+      cpu: 30m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+windowsMonitoring:
+  enabled: false
