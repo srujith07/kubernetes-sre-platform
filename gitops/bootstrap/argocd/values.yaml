@@ -14,7 +14,7 @@
 
 configs:
   cm:
-    url: "https://3.253.0.123/argo"
+    url: "https://34.250.125.81/argo"
 
   params:
     server.insecure: false
