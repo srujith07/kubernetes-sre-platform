@@ -51,6 +51,10 @@ grafana:
   service:
     type: ClusterIP
 
+  serviceMonitor:
+    enabled: true
+    path: /grafana/metrics
+
   persistence:
     enabled: false
 
