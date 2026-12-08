@@ -11,6 +11,7 @@
 # - TLS enabled
 # - Explicit resource allocation
 # - Accelerated Git reconciliation
+# - Prometheus metrics integration
 
 configs:
   cm:
@@ -27,6 +28,13 @@ configs:
 controller:
   replicas: 1
 
+  metrics:
+    enabled: true
+
+    serviceMonitor:
+      enabled: true
+      interval: 30s
+
   resources:
     requests:
       cpu: 250m
@@ -37,6 +45,13 @@ controller:
 
 server:
   replicas: 1
+
+  metrics:
+    enabled: true
+
+    serviceMonitor:
+      enabled: true
+      interval: 30s
 
   service:
     type: NodePort
@@ -57,6 +72,13 @@ server:
 repoServer:
   replicas: 1
 
+  metrics:
+    enabled: true
+
+    serviceMonitor:
+      enabled: true
+      interval: 30s
+
   resources:
     requests:
       cpu: 100m
@@ -67,6 +89,13 @@ repoServer:
 
 applicationSet:
   replicas: 1
+
+  metrics:
+    enabled: true
+
+    serviceMonitor:
+      enabled: true
+      interval: 30s
 
   resources:
     requests:
